@@ -224,7 +224,7 @@ export async function i3b8461aa9eac5f10837c2515b5231e78(args: Args, ctx: Ctx): P
 	});
 
 	const featId = dive.featId;
-	for (const scope of dive.scopes.filter((each) => each.ours)) packIgnored(hero, featId, scope);
+	for (const scope of dive.scopes.filter((each) => each.ours)) packIgnored(hero, featId, id, scope);
 	ctx.out(`landed ${String(dive.doc.fm.name)}${lines.length > 0 ? `\n${lines.join("\n")}` : ""}`);
 }
 

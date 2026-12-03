@@ -2,8 +2,8 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, renameSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
-import { unzipSync } from "fflate";
-import { join } from "node:path";
+import { unzipSync, zipSync } from "fflate";
+import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { i0e2024913efd5dc8afe194f5650bda20 as jump } from "./i0e2024913efd5dc8afe194f5650bda20.ts";
 import { i5f74ee87748f528b9fd9b00a48c2275b as pack } from "./i5f74ee87748f528b9fd9b00a48c2275b.ts";
@@ -49,7 +49,7 @@ test("keeps the work on the dive's ref, uncommitted changes and all, packs ignor
 	assert.equal(existsSync(join(f.checkout, "secrets.local")), false, "ignored files the base does not ignore are cleared, the pack holding them");
 	assert.equal(existsSync(join(f.checkout, "node_modules")), false);
 	assert.equal(git(f.remote, "for-each-ref", "refs/heads"), git(f.remote, "for-each-ref", "refs/heads/main"), "no branch was made");
-	assert.equal(existsSync(join(f.hero, ".nosedive", "local", "packs", f.featId, "data.zip")), true);
+	assert.equal(existsSync(join(f.hero, ".nosedive", "local", "packs", f.featId, id, "data.zip")), true);
 	assert.throws(() => f.onDeck(), "nothing is held");
 	const doc = f.doc(id);
 	assert.match(doc, new RegExp(`scopes:\\n {2}- ${f.repoId}:\\n {6}work-branch: work/ideas\\n {6}ref: ${tip}\\n`));
@@ -69,6 +69,7 @@ test("keeps the work on the dive's ref, uncommitted changes and all, packs ignor
 test("an ignored file rewritten during publication is captured, never cleaned from an older path list", async () => {
 	const f = fixture("pack-ignored-race");
 	await jump({ ref: f.featId }, f.ctx);
+	const id = f.onDeck();
 	writeFileSync(join(f.checkout, ".gitignore"), "secrets.local\n");
 	f.commit("idea.md", "an idea\n");
 	writeFileSync(join(f.checkout, "secrets.local"), "before\n");
@@ -77,7 +78,7 @@ test("an ignored file rewritten during publication is captured, never cleaned fr
 
 	await pack({}, f.ctx);
 
-	const zip = unzipSync(new Uint8Array(readFileSync(join(f.hero, ".nosedive", "local", "packs", f.featId, "data.zip"))));
+	const zip = unzipSync(new Uint8Array(readFileSync(join(f.hero, ".nosedive", "local", "packs", f.featId, id, "data.zip"))));
 	assert.equal(new TextDecoder().decode(zip["secrets.local"]), "during publish\n");
 });
 
@@ -100,7 +101,7 @@ test("packs ignored regular files only: a venv is remade, and a symlink, even to
 	symlinkSync(join(f.checkout, ".venv"), join(f.checkout, "linked"), "junction");
 
 	await pack({}, f.ctx);
-	const zip = join(f.hero, ".nosedive", "local", "packs", f.featId, "data.zip");
+	const zip = join(f.hero, ".nosedive", "local", "packs", f.featId, id, "data.zip");
 	assert.deepEqual(Object.keys(unzipSync(new Uint8Array(readFileSync(zip)))), ["secrets.local"], "neither the venv nor a symlink is packed");
 	await jump({ ref: id }, f.ctx);
 	assert.equal(readFileSync(join(f.checkout, "secrets.local"), "utf8"), "KEY=secret\n");
@@ -121,7 +122,7 @@ test("never packs or clears a workspace the checkout's own config names, nor the
 	await pack({}, f.ctx);
 	assert.equal(readFileSync(join(f.checkout, "workspace", "notes.md"), "utf8"), "kept\n", "kept in place, not packed");
 	assert.equal(readFileSync(join(f.checkout, "workspace", "nested", "work.md"), "utf8"), "a nested checkout's work\n");
-	assert.equal(existsSync(join(f.hero, ".nosedive", "local", "packs", f.featId, "data.zip")), false, "nothing was packed");
+	assert.equal(existsSync(join(f.hero, ".nosedive", "local", "packs", f.featId, id, "data.zip")), false, "nothing was packed");
 
 	await jump({ ref: id }, f.ctx);
 	assert.equal(readFileSync(join(f.checkout, "workspace", "notes.md"), "utf8"), "kept\n", "and jump leaves it alone");
@@ -220,7 +221,7 @@ async function packedInWorktree(f: ReturnType<typeof fixture>): Promise<{ wt: st
 test("a worktree's pack is kept in the hero's main checkout, so removing the worktree loses nothing and the main checkout's jump restores it", async () => {
 	const f = fixture("pack-worktree");
 	const { wt, id } = await packedInWorktree(f);
-	assert.equal(existsSync(join(f.hero, ".nosedive", "local", "packs", f.featId, "data.zip")), true, "packed in the main checkout");
+	assert.equal(existsSync(join(f.hero, ".nosedive", "local", "packs", f.featId, id, "data.zip")), true, "packed in the main checkout");
 	assert.equal(existsSync(join(wt, ".nosedive", "local", "packs")), false, "not in the worktree");
 	git(f.hero, "worktree", "remove", "--force", wt);
 
@@ -233,13 +234,89 @@ test("a pack still in a worktree's own packs, where packs were kept before, is m
 	const { wt, id } = await packedInWorktree(f);
 	const shared = join(f.hero, ".nosedive", "local", "packs");
 	const old = join(wt, ".nosedive", "local", "packs");
-	mkdirSync(join(old, f.featId), { recursive: true });
-	renameSync(join(shared, f.featId, "data.zip"), join(old, f.featId, "data.zip"));
+	mkdirSync(join(old, f.featId, id), { recursive: true });
+	renameSync(join(shared, f.featId, id, "data.zip"), join(old, f.featId, id, "data.zip"));
 
 	await jump({ ref: id }, { ...f.ctx, cwd: wt });
 	assert.equal(readFileSync(join(wt, "workspace", "data", "secrets.local"), "utf8"), "KEY=secret\n", "the ignored file is back");
-	assert.equal(existsSync(join(shared, f.featId, "data.zip")), true, "the pack now sits in the main checkout");
+	assert.equal(existsSync(join(shared, f.featId, id, "data.zip")), true, "the pack now sits in the main checkout");
 	assert.equal(existsSync(old), false, "and the worktree's packs are gone");
+});
+
+test("a hero reached through a symlink keeps its packs where they are: none is moved onto itself into orphans, and jump restores it", async () => {
+	const f = fixture("pack-worktree-symlink");
+	const link = join(tempDir("pack-link"), "hero");
+	symlinkSync(f.hero, link, "junction");
+	const { wt, id } = await packedInWorktree(f);
+	git(f.hero, "worktree", "remove", "--force", wt);
+
+	await jump({ ref: id }, { ...f.ctx, cwd: link });
+	assert.equal(readFileSync(join(link, "workspace", "data", "secrets.local"), "utf8"), "KEY=secret\n", "the ignored file is back");
+	const packs = join(f.hero, ".nosedive", "local", "packs");
+	assert.equal(existsSync(join(packs, "orphans")), false, "nothing went to orphans");
+	await pack({}, { ...f.ctx, cwd: link });
+	assert.equal(existsSync(join(packs, f.featId, id, "data.zip")), true, "packed again in place");
+	assert.equal(existsSync(join(packs, "orphans")), false, "and still nothing in orphans");
+});
+
+/** Commits an ignore rule for `file` in a checkout of data, then writes it. */
+function ignored(checkout: string, file: string, text: string): void {
+	writeFileSync(join(checkout, ".gitignore"), `${file}\n`);
+	git(checkout, "add", "-A");
+	git(checkout, "commit", "-q", "-m", `ignore ${file}`);
+	writeFileSync(join(checkout, file), text);
+}
+
+test("two dives of a feat in two worktrees keep their own packs: neither packing deletes or overwrites the other's, and each jumps back to its own", async () => {
+	const f = fixture("pack-two-dives");
+	const [one, two, three] = [f.plan("Do one part"), f.plan("Do another part"), f.plan("Do a third part")];
+	const at = tempDir("pack-two-wt");
+	const [a, b] = [join(at, "a"), join(at, "b")];
+	git(f.hero, "worktree", "add", "-q", "-b", "a", a, "main");
+	git(f.hero, "worktree", "add", "-q", "-b", "b", b, "main");
+	const [inA, inB] = [{ ...f.ctx, cwd: a }, { ...f.ctx, cwd: b }];
+	const [dataA, dataB] = [join(a, "workspace", "data"), join(b, "workspace", "data")];
+	const packs = join(f.hero, ".nosedive", "local", "packs", f.featId);
+
+	await jump({ ref: one }, inA);
+	await jump({ ref: two }, inB);
+	ignored(dataA, "secrets.local", "A\n");
+	await pack({}, inA);
+	await pack({}, inB);
+	assert.equal(existsSync(join(packs, one, "data.zip")), true, "a dive packing nothing leaves the other's pack");
+
+	await jump({ ref: two }, inB);
+	ignored(dataB, "secrets.local", "B\n");
+	await pack({}, inB);
+	const unzipped = (id: string) => new TextDecoder().decode(unzipSync(new Uint8Array(readFileSync(join(packs, id, "data.zip"))))["secrets.local"]);
+	assert.equal(unzipped(one), "A\n", "the other's pack is not overwritten");
+	assert.equal(unzipped(two), "B\n");
+
+	await jump({ ref: one }, inA);
+	await jump({ ref: two }, inB);
+	assert.equal(readFileSync(join(dataA, "secrets.local"), "utf8"), "A\n", "each dive gets its own back");
+	assert.equal(readFileSync(join(dataB, "secrets.local"), "utf8"), "B\n");
+	await pack({}, inA);
+	await pack({}, inB);
+
+	await jump({ ref: three }, f.ctx);
+	assert.equal(readFileSync(join(f.checkout, "secrets.local"), "utf8"), "B\n", "a new dive on the feat inherits its newest pack");
+	assert.equal(existsSync(join(f.hero, ".nosedive", "local", "packs", "orphans")), false, "nothing was orphaned");
+});
+
+test("a feat's pack from before packs were kept by dive is restored to its next dive, and never deleted by a dive packing nothing", async () => {
+	const f = fixture("pack-feat-level");
+	const old = join(f.hero, ".nosedive", "local", "packs", f.featId, "data.zip");
+	mkdirSync(dirname(old), { recursive: true });
+	writeFileSync(old, zipSync({ "secrets.local": new TextEncoder().encode("KEY=old\n") }));
+
+	await jump({ ref: f.featId }, f.ctx);
+	const id = f.onDeck();
+	assert.equal(readFileSync(join(f.checkout, "secrets.local"), "utf8"), "KEY=old\n", "the feat-level pack is restored");
+	unlinkSync(join(f.checkout, "secrets.local"));
+	await pack({}, f.ctx);
+	assert.equal(existsSync(old), true, "the feat-level pack is kept");
+	assert.equal(existsSync(join(dirname(old), id)), false, "and the dive, packing nothing, has no pack of its own");
 });
 
 test("refuses work in a read-only scope", async () => {

@@ -346,7 +346,7 @@ async function jumpPlanned({ ctx, hero, me, target, home, token, mode, homePlan,
 	for (const warning of warnings) ctx.err(warning);
 	const dive = heroDoc(hero, diveId)!;
 	for (const scope of moved) {
-		const orphaned = swapIgnored(hero, featId, scope);
+		const orphaned = swapIgnored(hero, featId, diveId, scope);
 		if (orphaned) ctx.out(`${scope.name}: ignored files from other work kept in ${relative(hero.dir, orphaned).replace(/\\/g, "/")}`);
 	}
 

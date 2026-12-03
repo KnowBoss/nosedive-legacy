@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { constants, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmdirSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
-import { dirname, isAbsolute, join, relative } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { unzipSync, zipSync } from "fflate";
 import type { Cape } from "nosedive-core";
 import { i01a138b2b8ee703cab227b010f588b6a as locateKbDoc } from "nosedive-core";
@@ -482,8 +482,52 @@ function spared(hero: Hero, dir: string): (path: string) => boolean {
 	return (path) => inside.some((prefix) => path.startsWith(prefix));
 }
 
+/**
+ * The hero's packs, one place for every checkout of it: the main checkout's `.nosedive/local/packs`, found by git's common
+ * dir as dehydrate-repo.workspace finds a checkout's cache, or `<common dir>/nosedive/packs` when the common dir is no `.git`
+ * in a work tree (a bare repo, a separate git dir). Packs a checkout still keeps in its own `.nosedive/local/packs`, where
+ * they were before, are moved there first, so none is lost or missed.
+ */
 function packsDir(hero: Hero): string {
-	return join(hero.dir, ".nosedive", "local", "packs");
+	const own = join(hero.dir, ".nosedive", "local", "packs");
+	const common = runGit(hero.dir, "rev-parse", "--path-format=absolute", "--git-common-dir");
+	if (!common.ok) return own;
+	const main = dirname(common.text);
+	const inTree = basename(common.text) === ".git" && samePath(runGit(main, "rev-parse", "--path-format=absolute", "--git-common-dir").text, common.text);
+	const shared = inTree ? join(main, ".nosedive", "local", "packs") : join(common.text, "nosedive", "packs");
+	if (!samePath(own, shared)) movePacks(own, shared);
+	return shared;
+}
+
+function samePath(a: string, b: string): boolean {
+	const [x, y] = [resolve(a), resolve(b)];
+	return process.platform === "win32" ? x.toLowerCase() === y.toLowerCase() : x === y;
+}
+
+/** Moves every pack under `from` to the same place under `to`; one already there is kept, and the moved one goes to orphans beside it. */
+function movePacks(from: string, to: string): void {
+	if (!existsSync(from)) return;
+	for (const entry of readdirSync(from, { recursive: true, withFileTypes: true })) {
+		if (!entry.isFile()) continue;
+		const path = join(entry.parentPath, entry.name);
+		const rel = relative(from, path);
+		let dest = join(to, rel);
+		if (existsSync(dest)) dest = join(to, "orphans", `${rel.replace(/[\\/]/g, "-").replace(/\.zip$/, "")}-${new Date().toISOString().replace(/[:.]/g, "-")}-${randomUUID()}.zip`);
+		mkdirSync(dirname(dest), { recursive: true });
+		try {
+			renameSync(path, dest);
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code !== "EXDEV") throw error;
+			copyFileSync(path, dest, constants.COPYFILE_EXCL);
+			unlinkSync(path);
+		}
+	}
+	rmEmpty(from);
+}
+
+function rmEmpty(dir: string): void {
+	for (const entry of readdirSync(dir, { withFileTypes: true })) if (entry.isDirectory()) rmEmpty(join(dir, entry.name));
+	try { rmdirSync(dir); } catch {}
 }
 
 function read(dir: string, files: string[]): Record<string, Uint8Array> {

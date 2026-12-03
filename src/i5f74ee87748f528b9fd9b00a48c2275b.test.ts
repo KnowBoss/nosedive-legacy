@@ -201,6 +201,47 @@ test("a dive's ref under the name before hero-dive-refs is jumped, and its next 
 	assert.equal(git(f.remote, "for-each-ref", "--format=%(refname) %(objectname)", "refs/nosedive"), `${ref} ${mine}`);
 });
 
+/** A linked worktree of the hero, on a new branch cut from main, holding a dive on the feat with an ignored file in its checkout of data. */
+async function packedInWorktree(f: ReturnType<typeof fixture>): Promise<{ wt: string; id: string }> {
+	const wt = join(tempDir("pack-wt"), "feat");
+	git(f.hero, "worktree", "add", "-q", "-b", "feat", wt, "main");
+	const ctx = { ...f.ctx, cwd: wt };
+	await jump({ ref: f.featId }, ctx);
+	const id = f.onDeck(wt);
+	const checkout = join(wt, "workspace", "data");
+	writeFileSync(join(checkout, ".gitignore"), "secrets.local\n");
+	git(checkout, "add", "-A");
+	git(checkout, "commit", "-q", "-m", "ignore secrets");
+	writeFileSync(join(checkout, "secrets.local"), "KEY=secret\n");
+	await pack({}, ctx);
+	return { wt, id };
+}
+
+test("a worktree's pack is kept in the hero's main checkout, so removing the worktree loses nothing and the main checkout's jump restores it", async () => {
+	const f = fixture("pack-worktree");
+	const { wt, id } = await packedInWorktree(f);
+	assert.equal(existsSync(join(f.hero, ".nosedive", "local", "packs", f.featId, "data.zip")), true, "packed in the main checkout");
+	assert.equal(existsSync(join(wt, ".nosedive", "local", "packs")), false, "not in the worktree");
+	git(f.hero, "worktree", "remove", "--force", wt);
+
+	await jump({ ref: id }, f.ctx);
+	assert.equal(readFileSync(join(f.checkout, "secrets.local"), "utf8"), "KEY=secret\n", "the ignored file is back");
+});
+
+test("a pack still in a worktree's own packs, where packs were kept before, is moved to the main checkout's and restored", async () => {
+	const f = fixture("pack-worktree-old");
+	const { wt, id } = await packedInWorktree(f);
+	const shared = join(f.hero, ".nosedive", "local", "packs");
+	const old = join(wt, ".nosedive", "local", "packs");
+	mkdirSync(join(old, f.featId), { recursive: true });
+	renameSync(join(shared, f.featId, "data.zip"), join(old, f.featId, "data.zip"));
+
+	await jump({ ref: id }, { ...f.ctx, cwd: wt });
+	assert.equal(readFileSync(join(wt, "workspace", "data", "secrets.local"), "utf8"), "KEY=secret\n", "the ignored file is back");
+	assert.equal(existsSync(join(shared, f.featId, "data.zip")), true, "the pack now sits in the main checkout");
+	assert.equal(existsSync(old), false, "and the worktree's packs are gone");
+});
+
 test("refuses work in a read-only scope", async () => {
 	const f = fixture("pack-readonly", { readOnly: true });
 	await jump({ ref: f.featId }, f.ctx);

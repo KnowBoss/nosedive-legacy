@@ -184,7 +184,7 @@ test("a hero wearing legacy, its dives as legacy nosedive wrote them: seeding gi
 });
 
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { unzipSync, zipSync } from "fflate";
 import { removeRebuildable, stageOrphans, swapIgnored } from "./i01a1c72ba0a67a64836f167c23ffa097.ts";
@@ -231,6 +231,22 @@ test("restoring a pack never follows a symlink and keeps the blocked entry aside
 	const orphaned = swapIgnored(hero, f.featId, f.onDeck(), { name: "data", dir: f.checkout });
 	assert.equal(readFileSync(join(target, "work.txt"), "utf8"), "outside work\n");
 	assert.ok(orphaned, "the blocked pack entry is archived and reported");
+});
+
+test("restoring a dive's empty pack writes nothing, and the empty pack never matches files the checkout holds, which go to orphans", async () => {
+	const f = fixture("swap-empty");
+	await jump({ ref: f.featId }, f.ctx);
+	const hero = findBridge(f.hero)!;
+	const id = f.onDeck();
+	const pack = join(f.hero, ".nosedive", "local", "packs", f.featId, id, "data.zip");
+	mkdirSync(dirname(pack), { recursive: true });
+	writeFileSync(pack, zipSync({}));
+	writeFileSync(join(f.checkout, ".gitignore"), "keep.local\n");
+	writeFileSync(join(f.checkout, "keep.local"), "other work\n");
+	const orphaned = swapIgnored(hero, f.featId, id, { name: "data", dir: f.checkout });
+	assert.ok(orphaned, "the checkout's files are kept aside");
+	assert.equal(new TextDecoder().decode(unzipSync(new Uint8Array(readFileSync(orphaned)))["keep.local"]), "other work\n");
+	assert.equal(existsSync(join(f.checkout, "keep.local")), false, "and the empty pack restores nothing");
 });
 
 test("rebuildable cleanup deletes only the staged bytes and preserves a replacement at the live path", () => {

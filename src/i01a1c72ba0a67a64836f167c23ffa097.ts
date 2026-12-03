@@ -552,6 +552,8 @@ function moveExclusive(from: string, to: string): boolean {
 			copyFileSync(from, to, constants.COPYFILE_EXCL);
 		} catch (copying) {
 			if ((copying as NodeJS.ErrnoException).code === "EEXIST") return false;
+			// COPYFILE_EXCL means nothing was at `to` before: whatever is there now is this copy's part, so it goes.
+			rmSync(to, { force: true });
 			throw copying;
 		}
 	}
@@ -592,10 +594,13 @@ function packToRestore(hero: Hero, featId: string, diveId: string, repo: string)
 	return featPacks(packsDir(hero), featId, repo).sort((a, b) => statSync(b).mtimeMs - statSync(a).mtimeMs)[0];
 }
 
-/** Drops a dive's own pack of a repo, and its dive folder once empty; never another dive's, nor the feat-level one. */
-function dropDivePack(path: string): void {
-	rmSync(path, { force: true });
-	try { rmdirSync(dirname(path)); } catch {}
+/**
+ * Writes a dive's own pack of a repo, never another dive's nor the feat-level one. A dive with nothing to keep gets an
+ * empty pack, not none, so its next jump restores nothing rather than falling back to the feat's: a file it deleted stays gone.
+ */
+function writeDivePack(path: string, files: Record<string, Uint8Array>): void {
+	mkdirSync(dirname(path), { recursive: true });
+	writeFileSync(path, zipSync(files));
 }
 
 function rmEmpty(dir: string): void {
@@ -637,16 +642,11 @@ export function stageOrphans(dir: string, files: string[], staging: string, afte
 	return read(staging, files);
 }
 
-/** Zips a scope's keepable ignored files to the dive's pack under its feat, replacing it, or deleting it when there are none; returns how many. */
+/** Zips a scope's keepable ignored files to the dive's pack under its feat, replacing it, an empty pack when there are none; returns how many. */
 export function packIgnored(hero: Hero, featId: string, diveId: string, scope: { name: string; dir: string }): number {
 	const path = divePack(hero, featId, diveId, scope.name);
 	const files = existsSync(scope.dir) ? keepable(hero, scope.dir) : [];
-	if (files.length === 0) {
-		dropDivePack(path);
-		return 0;
-	}
-	mkdirSync(dirname(path), { recursive: true });
-	writeFileSync(path, zipSync(read(scope.dir, files)));
+	writeDivePack(path, read(scope.dir, files));
 	return files.length;
 }
 
@@ -671,7 +671,7 @@ function stageAndPackIgnored(hero: Hero, featId: string, diveId: string, scope: 
 	const files = seen.packed;
 	const path = divePack(hero, featId, diveId, scope.name);
 	if (files.length === 0 && seen.rebuildable.size === 0 && seen.links.length === 0) {
-		dropDivePack(path);
+		writeDivePack(path, {});
 		return 0;
 	}
 	const staging = mkdtempSync(join(scope.dir, ".nosedive-pack-"));
@@ -695,11 +695,7 @@ function stageAndPackIgnored(hero: Hero, featId: string, diveId: string, scope: 
 			moved.push(file);
 		}
 		// What is zipped is what was moved, whatever it held by then; only that is deleted.
-		if (moved.length === 0) dropDivePack(path);
-		else {
-			mkdirSync(dirname(path), { recursive: true });
-			writeFileSync(path, zipSync(read(staging, moved)));
-		}
+		writeDivePack(path, read(staging, moved));
 		const dirs = new Set(moved.flatMap((file) => {
 			const parts = file.split("/");
 			return parts.slice(0, -1).map((_, i) => parts.slice(0, i + 1).join("/"));
@@ -744,6 +740,7 @@ export function swapIgnored(hero: Hero, featId: string, diveId: string, scope: {
 		const staging = mkdtempSync(join(scope.dir, ".nosedive-orphan-"));
 		try {
 			const current = stageOrphans(scope.dir, files, staging);
+			// Files there are never matched by an empty pack, a dive's that kept nothing: they go to orphans.
 			if (!repoPacks(hero, scope.name).some((pack) => same(current, unzipSync(new Uint8Array(readFileSync(pack)))))) orphaned = writeOrphanPack(hero, scope.name, current);
 			rmSync(staging, { recursive: true });
 		} catch (error) {

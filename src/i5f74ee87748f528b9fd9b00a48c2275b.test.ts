@@ -122,7 +122,7 @@ test("never packs or clears a workspace the checkout's own config names, nor the
 	await pack({}, f.ctx);
 	assert.equal(readFileSync(join(f.checkout, "workspace", "notes.md"), "utf8"), "kept\n", "kept in place, not packed");
 	assert.equal(readFileSync(join(f.checkout, "workspace", "nested", "work.md"), "utf8"), "a nested checkout's work\n");
-	assert.equal(existsSync(join(f.hero, ".nosedive", "local", "packs", f.featId, id, "data.zip")), false, "nothing was packed");
+	assert.deepEqual(unzipSync(new Uint8Array(readFileSync(join(f.hero, ".nosedive", "local", "packs", f.featId, id, "data.zip")))), {}, "nothing was packed");
 
 	await jump({ ref: id }, f.ctx);
 	assert.equal(readFileSync(join(f.checkout, "workspace", "notes.md"), "utf8"), "kept\n", "and jump leaves it alone");
@@ -316,7 +316,29 @@ test("a feat's pack from before packs were kept by dive is restored to its next 
 	unlinkSync(join(f.checkout, "secrets.local"));
 	await pack({}, f.ctx);
 	assert.equal(existsSync(old), true, "the feat-level pack is kept");
-	assert.equal(existsSync(join(dirname(old), id)), false, "and the dive, packing nothing, has no pack of its own");
+	assert.deepEqual(unzipSync(new Uint8Array(readFileSync(join(dirname(old), id, "data.zip")))), {}, "and the dive, packing nothing, has an empty pack of its own");
+});
+
+test("a file a dive deletes stays deleted on its next jump, with a sibling dive's pack and a feat-level pack there to fall back to", async () => {
+	const f = fixture("pack-deleted");
+	const [mine, sibling] = [f.plan("Do my part"), f.plan("Do a sibling part")];
+	const packs = join(f.hero, ".nosedive", "local", "packs", f.featId);
+	mkdirSync(join(packs, sibling), { recursive: true });
+	writeFileSync(join(packs, "data.zip"), zipSync({ "secrets.local": new TextEncoder().encode("KEY=feat-level\n") }));
+	writeFileSync(join(packs, sibling, "data.zip"), zipSync({ "secrets.local": new TextEncoder().encode("KEY=sibling\n") }));
+
+	await jump({ ref: mine }, f.ctx);
+	ignored(f.checkout, "secrets.local", "KEY=mine\n");
+	await pack({}, f.ctx);
+	await jump({ ref: mine }, f.ctx);
+	assert.equal(readFileSync(join(f.checkout, "secrets.local"), "utf8"), "KEY=mine\n", "its own pack is restored");
+	unlinkSync(join(f.checkout, "secrets.local"));
+	await pack({}, f.ctx);
+	assert.deepEqual(unzipSync(new Uint8Array(readFileSync(join(packs, mine, "data.zip")))), {}, "the dive keeps an empty pack");
+
+	await jump({ ref: mine }, f.ctx);
+	assert.equal(existsSync(join(f.checkout, "secrets.local")), false, "the deleted file stays deleted");
+	assert.equal(existsSync(join(f.hero, ".nosedive", "local", "packs", "orphans")), false, "and nothing was orphaned");
 });
 
 test("refuses work in a read-only scope", async () => {

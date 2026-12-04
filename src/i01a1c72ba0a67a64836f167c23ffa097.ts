@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
-import { constants, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmdirSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
-import { dirname, isAbsolute, join, relative } from "node:path";
+import { constants, copyFileSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmdirSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { unzipSync, zipSync } from "fflate";
 import type { Cape } from "nosedive-core";
 import { i01a138b2b8ee703cab227b010f588b6a as locateKbDoc } from "nosedive-core";
@@ -482,8 +482,130 @@ function spared(hero: Hero, dir: string): (path: string) => boolean {
 	return (path) => inside.some((prefix) => path.startsWith(prefix));
 }
 
+/**
+ * The hero's packs, one place for every checkout of it: the main checkout's `.nosedive/local/packs`, found by git's common
+ * dir as dehydrate-repo.workspace finds a checkout's cache, or `<common dir>/nosedive/packs` when the common dir is no `.git`
+ * in a work tree (a bare repo, a separate git dir). Packs a checkout still keeps in its own `.nosedive/local/packs`, where
+ * they were before, are moved there first, so none is lost or missed. Resolved, and moved, once per hero a command loads.
+ */
 function packsDir(hero: Hero): string {
-	return join(hero.dir, ".nosedive", "local", "packs");
+	const known = resolvedPacks.get(hero);
+	if (known !== undefined) return known;
+	const own = join(hero.dir, ".nosedive", "local", "packs");
+	const common = runGit(hero.dir, "rev-parse", "--path-format=absolute", "--git-common-dir");
+	let shared = own;
+	if (common.ok) {
+		const main = dirname(common.text);
+		const inTree = basename(common.text) === ".git" && samePath(runGit(main, "rev-parse", "--path-format=absolute", "--git-common-dir").text, common.text);
+		shared = inTree ? join(main, ".nosedive", "local", "packs") : join(common.text, "nosedive", "packs");
+		// The same folder reached by another path (a symlink, a junction, /tmp's real path) is no move: compared resolved.
+		if (!samePath(own, shared)) movePacks(own, shared);
+	}
+	resolvedPacks.set(hero, shared);
+	return shared;
+}
+
+const resolvedPacks = new WeakMap<Hero, string>();
+
+/** A path as the filesystem resolves it: its nearest existing ancestor's real path, the rest joined on. */
+function canonical(path: string): string {
+	const full = resolve(path);
+	try {
+		return realpathSync.native(full);
+	} catch {}
+	const parent = dirname(full);
+	return parent === full ? full : join(canonical(parent), basename(full));
+}
+
+function samePath(a: string, b: string): boolean {
+	const [x, y] = [canonical(a), canonical(b)];
+	return process.platform === "win32" ? x.toLowerCase() === y.toLowerCase() : x === y;
+}
+
+/** Moves every pack under `from` to the same place under `to`; one already there is kept, and the moved one goes to orphans beside it. */
+function movePacks(from: string, to: string): void {
+	if (!existsSync(from) || samePath(from, to)) return;
+	for (const entry of readdirSync(from, { recursive: true, withFileTypes: true })) {
+		if (!entry.isFile()) continue;
+		const path = join(entry.parentPath, entry.name);
+		const rel = relative(from, path);
+		if (moveExclusive(path, join(to, rel))) continue;
+		const orphan = join(to, "orphans", `${rel.replace(/[\\/]/g, "-").replace(/\.zip$/, "")}-${new Date().toISOString().replace(/[:.]/g, "-")}-${randomUUID()}.zip`);
+		if (!moveExclusive(path, orphan)) throw new Error(`${path} could not be moved to ${orphan}: it exists`);
+	}
+	rmEmpty(from);
+}
+
+/**
+ * Moves a file to `to` only if nothing is there, atomically: a hard link then the unlink, or an exclusive copy where links
+ * cannot be made (another device, a filesystem without them). False, the file left where it is, when `to` exists.
+ */
+function moveExclusive(from: string, to: string): boolean {
+	mkdirSync(dirname(to), { recursive: true });
+	try {
+		linkSync(from, to);
+	} catch (error) {
+		const code = (error as NodeJS.ErrnoException).code;
+		if (code === "EEXIST") return false;
+		if (code !== "EXDEV" && code !== "EPERM" && code !== "ENOTSUP" && code !== "ENOSYS") throw error;
+		try {
+			copyFileSync(from, to, constants.COPYFILE_EXCL);
+		} catch (copying) {
+			if ((copying as NodeJS.ErrnoException).code === "EEXIST") return false;
+			// COPYFILE_EXCL means nothing was at `to` before: whatever is there now is this copy's part, so it goes.
+			rmSync(to, { force: true });
+			throw copying;
+		}
+	}
+	unlinkSync(from);
+	return true;
+}
+
+/** Where a dive keeps a repo's pack: under its feat, by dive, so two dives of a feat never share one. */
+function divePack(hero: Hero, featId: string, diveId: string, repo: string): string {
+	return join(packsDir(hero), featId, diveId, `${repo}.zip`);
+}
+
+/** A feat's packs of a repo: each dive's, and the feat-level one packs were before they were kept by dive. */
+function featPacks(packs: string, featId: string, repo: string): string[] {
+	const dir = join(packs, featId);
+	let entries;
+	try {
+		entries = readdirSync(dir, { withFileTypes: true });
+	} catch {
+		return [];
+	}
+	const dives = entries.filter((entry) => entry.isDirectory()).map((entry) => join(dir, entry.name, `${repo}.zip`));
+	return [join(dir, `${repo}.zip`), ...dives].filter(isFile);
+}
+
+function isFile(path: string): boolean {
+	try {
+		return statSync(path).isFile();
+	} catch {
+		return false;
+	}
+}
+
+/** The pack a dive's jump restores for a repo: its own, else its feat's newest, so a new dive inherits the feat's ignored files. */
+function packToRestore(hero: Hero, featId: string, diveId: string, repo: string): string | undefined {
+	const own = divePack(hero, featId, diveId, repo);
+	if (isFile(own)) return own;
+	return featPacks(packsDir(hero), featId, repo).sort((a, b) => statSync(b).mtimeMs - statSync(a).mtimeMs)[0];
+}
+
+/**
+ * Writes a dive's own pack of a repo, never another dive's nor the feat-level one. A dive with nothing to keep gets an
+ * empty pack, not none, so its next jump restores nothing rather than falling back to the feat's: a file it deleted stays gone.
+ */
+function writeDivePack(path: string, files: Record<string, Uint8Array>): void {
+	mkdirSync(dirname(path), { recursive: true });
+	writeFileSync(path, zipSync(files));
+}
+
+function rmEmpty(dir: string): void {
+	for (const entry of readdirSync(dir, { withFileTypes: true })) if (entry.isDirectory()) rmEmpty(join(dir, entry.name));
+	try { rmdirSync(dir); } catch {}
 }
 
 function read(dir: string, files: string[]): Record<string, Uint8Array> {
@@ -520,16 +642,11 @@ export function stageOrphans(dir: string, files: string[], staging: string, afte
 	return read(staging, files);
 }
 
-/** Zips a scope's keepable ignored files to its feat's pack, replacing it, or deleting it when there are none; returns how many. */
-export function packIgnored(hero: Hero, featId: string, scope: { name: string; dir: string }): number {
-	const path = join(packsDir(hero), featId, `${scope.name}.zip`);
+/** Zips a scope's keepable ignored files to the dive's pack under its feat, replacing it, an empty pack when there are none; returns how many. */
+export function packIgnored(hero: Hero, featId: string, diveId: string, scope: { name: string; dir: string }): number {
+	const path = divePack(hero, featId, diveId, scope.name);
 	const files = existsSync(scope.dir) ? keepable(hero, scope.dir) : [];
-	if (files.length === 0) {
-		rmSync(path, { force: true });
-		return 0;
-	}
-	mkdirSync(dirname(path), { recursive: true });
-	writeFileSync(path, zipSync(read(scope.dir, files)));
+	writeDivePack(path, read(scope.dir, files));
 	return files.length;
 }
 
@@ -550,11 +667,11 @@ export function seeIgnored(hero: Hero, dir: string): IgnoredSeen {
 	return { packed, rebuildable, links: ignoredLinks(hero, dir) };
 }
 
-function stageAndPackIgnored(hero: Hero, featId: string, scope: { name: string; dir: string }, seen: IgnoredSeen): number {
+function stageAndPackIgnored(hero: Hero, featId: string, diveId: string, scope: { name: string; dir: string }, seen: IgnoredSeen): number {
 	const files = seen.packed;
-	const path = join(packsDir(hero), featId, `${scope.name}.zip`);
+	const path = divePack(hero, featId, diveId, scope.name);
 	if (files.length === 0 && seen.rebuildable.size === 0 && seen.links.length === 0) {
-		rmSync(path, { force: true });
+		writeDivePack(path, {});
 		return 0;
 	}
 	const staging = mkdtempSync(join(scope.dir, ".nosedive-pack-"));
@@ -578,11 +695,7 @@ function stageAndPackIgnored(hero: Hero, featId: string, scope: { name: string; 
 			moved.push(file);
 		}
 		// What is zipped is what was moved, whatever it held by then; only that is deleted.
-		if (moved.length === 0) rmSync(path, { force: true });
-		else {
-			mkdirSync(dirname(path), { recursive: true });
-			writeFileSync(path, zipSync(read(staging, moved)));
-		}
+		writeDivePack(path, read(staging, moved));
 		const dirs = new Set(moved.flatMap((file) => {
 			const parts = file.split("/");
 			return parts.slice(0, -1).map((_, i) => parts.slice(0, i + 1).join("/"));
@@ -617,25 +730,25 @@ function stageAndPackIgnored(hero: Hero, featId: string, scope: { name: string; 
 }
 
 /**
- * Swaps a checkout's keepable ignored files for its feat's pack. Files the repo's newest pack does not match are
- * zipped to an orphan pack first, whose path it returns.
+ * Swaps a checkout's keepable ignored files for the dive's pack, or its feat's newest. Files no pack of the repo
+ * matches are zipped to an orphan pack first, whose path it returns.
  */
-export function swapIgnored(hero: Hero, featId: string, scope: { name: string; dir: string }): string | undefined {
+export function swapIgnored(hero: Hero, featId: string, diveId: string, scope: { name: string; dir: string }): string | undefined {
 	const files = keepable(hero, scope.dir);
 	let orphaned: string | undefined;
 	if (files.length > 0) {
 		const staging = mkdtempSync(join(scope.dir, ".nosedive-orphan-"));
 		try {
 			const current = stageOrphans(scope.dir, files, staging);
-			const newest = newestPack(hero, scope.name);
-			if (!newest || !same(current, unzipSync(new Uint8Array(readFileSync(newest))))) orphaned = writeOrphanPack(hero, scope.name, current);
+			// Files there are never matched by an empty pack, a dive's that kept nothing: they go to orphans.
+			if (!repoPacks(hero, scope.name).some((pack) => same(current, unzipSync(new Uint8Array(readFileSync(pack)))))) orphaned = writeOrphanPack(hero, scope.name, current);
 			rmSync(staging, { recursive: true });
 		} catch (error) {
 			throw new Error(`ignored files were kept in ${staging} because their orphan pack could not be completed: ${(error as Error).message}`);
 		}
 	}
-	const pack = join(packsDir(hero), featId, `${scope.name}.zip`);
-	if (existsSync(pack)) {
+	const pack = packToRestore(hero, featId, diveId, scope.name);
+	if (pack) {
 		// A path the destination tracks is the tree's, never a pack entry's to overwrite.
 		const tracked = new Set(runGit(scope.dir, "ls-files").text.split("\n").filter(Boolean));
 		const blocked: Record<string, Uint8Array> = {};
@@ -667,15 +780,11 @@ function writeOrphanPack(hero: Hero, name: string, files: Record<string, Uint8Ar
 	return path;
 }
 
-/** The most recently written pack of a repo, across feats. */
-function newestPack(hero: Hero, name: string): string | undefined {
+/** Every pack of a repo, across feats and their dives, orphans left out. */
+function repoPacks(hero: Hero, name: string): string[] {
 	const dir = packsDir(hero);
-	if (!existsSync(dir)) return undefined;
-	return readdirSync(dir)
-		.filter((feat) => feat !== "orphans")
-		.map((feat) => join(dir, feat, `${name}.zip`))
-		.filter((path) => existsSync(path))
-		.sort((a, b) => statSync(b).mtimeMs - statSync(a).mtimeMs)[0];
+	if (!existsSync(dir)) return [];
+	return readdirSync(dir).filter((feat) => feat !== "orphans").flatMap((feat) => featPacks(dir, feat, name));
 }
 
 function same(a: Record<string, Uint8Array>, b: Record<string, Uint8Array>): boolean {
@@ -1042,9 +1151,9 @@ function putDownOnce(dive: Dive, version: string, command: string, record: (done
 	carry({ steps, after }, command);
 	for (const scope of writable) {
 		const found = ignored.get(scope.repoId)!;
-		stageAndPackIgnored(hero, dive.featId, scope, found);
+		stageAndPackIgnored(hero, dive.featId, id, scope, found);
 	}
-	for (const scope of dive.scopes.filter((each) => each.ours && !writable.includes(each))) packIgnored(hero, dive.featId, scope);
+	for (const scope of dive.scopes.filter((each) => each.ours && !writable.includes(each))) packIgnored(hero, dive.featId, id, scope);
 	return done;
 }
 

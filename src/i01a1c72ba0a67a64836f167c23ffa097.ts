@@ -176,7 +176,7 @@ export function homeOf(hero: Hero, token: string): string | undefined {
 	return localBranches(hero).find((branch) => !parseDiveBranch(branch) && tokenOf(hero, branch) === token);
 }
 
-/** A branch's upstream: the remote, the branch's name there, and the ref it is fetched to; nothing when it has none. */
+/** A branch's upstream (`branch.<b>.remote` and `.merge`), or its record target, in one shape: the remote, the branch's name there, and the ref it is fetched to; nothing when it has none. */
 export type Upstream = { remote: string; name: string; ref: string };
 export function upstreamOf(hero: Hero, branch: string): Upstream | undefined {
 	const remote = runGit(hero.dir, "config", `branch.${branch}.remote`).text;
@@ -186,10 +186,59 @@ export function upstreamOf(hero: Hero, branch: string): Upstream | undefined {
 	return { remote, name, ref: `refs/remotes/${remote}/${name}` };
 }
 
-/** A dive's home with its upstream, refusing one with none: the dive's records would be stranded in a local branch (records-on-jumped-branch). */
-export function homeUpstream(hero: Hero, home: string): Upstream {
-	const up = upstreamOf(hero, home);
-	if (!up) throw new Error(`${home} has no upstream, so the dive's records would be stranded here: push it first, as \`git push -u origin ${home}\``);
+/**
+ * A branch's explicit push target: where a push refspec of its push remote (`remote.<pushRemote>.push`) maps it, read as git
+ * resolves `@{push}` but before the tracking ref exists; nothing when no refspec maps it. `push.default` alone never makes one.
+ */
+export function pushTargetOf(hero: Hero, branch: string): Upstream | undefined {
+	const [remote = "", remoteRef = "", tracking = ""] = runGit(hero.dir, "for-each-ref", "--format=%(push:remotename) %(push:remoteref) %(push)", `refs/heads/${branch}`).text.split(" ");
+	if (!remote || remote === "." || !remoteRef) return undefined;
+	if (!runGit(hero.dir, "config", "--get-all", `remote.${remote}.push`).text) return undefined;
+	if (!remoteRef.startsWith("refs/heads/")) throw new Error(`${branch}'s push refspec maps it to ${remote} ${remoteRef}, which is no branch, so nothing was changed: fix remote.${remote}.push`);
+	const name = remoteRef.slice("refs/heads/".length);
+	return { remote, name, ref: tracking || `refs/remotes/${remote}/${name}` };
+}
+
+/** Whether a branch is split: a push refspec sends it somewhere other than its upstream, the remote or the branch name differing. */
+export function isSplit(hero: Hero, branch: string): boolean {
+	const target = pushTargetOf(hero, branch);
+	const up = upstreamOf(hero, branch);
+	return target !== undefined && (up === undefined || up.remote !== target.remote || up.name !== target.name);
+}
+
+/** The url a push to a remote goes to, which tells two remote names for one repo apart from two repos. */
+function pushUrl(hero: Hero, remote: string): string {
+	return runGit(hero.dir, "remote", "get-url", "--push", remote).text;
+}
+
+/** Whether two remote branches are one: the same name on the same remote, or on remotes that push to the same url. */
+function sameBranch(hero: Hero, a: { remote: string; name: string }, b: { remote: string; name: string }): boolean {
+	if (a.name !== b.name) return false;
+	if (a.remote === b.remote) return true;
+	const url = pushUrl(hero, a.remote);
+	return url !== "" && url === pushUrl(hero, b.remote);
+}
+
+/**
+ * Where a branch's records go, its record target: its explicit push target when a push refspec maps it (push-target-source),
+ * else its upstream; nothing when it has neither. Every record push resolves through here. A split branch whose refspec maps
+ * it to its upstream or to origin's trunk is refused (land-onto-trunk-guard): nosedive never records onto either from a split home.
+ */
+export function recordTarget(hero: Hero, branch: string): Upstream | undefined {
+	const target = pushTargetOf(hero, branch);
+	if (!target) return upstreamOf(hero, branch);
+	if (!isSplit(hero, branch)) return target;
+	const up = upstreamOf(hero, branch);
+	const trunk = { remote: "origin", name: heroTrunk(hero) };
+	const hit = up && sameBranch(hero, target, up) ? `its upstream, ${up.remote}/${up.name}` : runGit(hero.dir, "remote", "get-url", "origin").ok && sameBranch(hero, target, trunk) ? `origin's trunk, ${trunk.name}` : undefined;
+	if (hit) throw new Error(`${branch} is split, and its push refspec sends its records to ${target.remote}/${target.name}, which is ${hit}: nosedive never records there from a split home, so nothing was pushed: map ${branch} to its pilot branch in remote.${target.remote}.push`);
+	return target;
+}
+
+/** A dive's home with its record target, refusing one with none: the dive's records would be stranded in a local branch (records-on-jumped-branch). */
+export function homeTarget(hero: Hero, home: string): Upstream {
+	const up = recordTarget(hero, home);
+	if (!up) throw new Error(`${home} has no upstream or push target, so the dive's records would be stranded here: push it first, as \`git push -u origin ${home}\``);
 	return up;
 }
 
@@ -228,9 +277,13 @@ export async function replanning<T>(attempt: () => Promise<T> | T): Promise<T> {
 	}
 }
 
-/** The home's upstream: its own, or origin's trunk when the home has none and shares history with it, adopted in memory only; the config that would keep it is for the commit to write (jump-adopts-trunk-sharing-history). */
-export function resolveUpstream(hero: Hero, home: string): { up: Upstream; adopted?: string; config: [string, string][] } {
-	const own = upstreamOf(hero, home);
+/**
+ * The home's record target: its own (its push target or upstream), or origin's trunk when the home has neither and shares history
+ * with it, adopted in memory only; the config that would keep it is for the commit to write (jump-adopts-trunk-sharing-history).
+ * A home with a push target and no upstream adopts nothing.
+ */
+export function resolveTarget(hero: Hero, home: string): { up: Upstream; adopted?: string; config: [string, string][] } {
+	const own = recordTarget(hero, home);
 	if (own) return { up: own, config: [] };
 	// Origin's own word for its default branch, not a possibly stale origin/HEAD; offline is no reason to say the home has no upstream.
 	const asked = runGit(hero.dir, "ls-remote", "--symref", "origin", "HEAD");
@@ -239,11 +292,11 @@ export function resolveUpstream(hero: Hero, home: string): { up: Upstream; adopt
 	const up: Upstream = { remote: "origin", name: trunk, ref: `refs/remotes/origin/${trunk}` };
 	const fetched = runGit(hero.dir, "fetch", "-q", "origin", `+refs/heads/${trunk}:${up.ref}`);
 	if (!fetched.ok) throw new Error(`cannot fetch origin/${trunk}, so ${home} was left without an upstream (offline?): ${fetched.text}`);
-	if (!runGit(hero.dir, "merge-base", up.ref, `refs/heads/${home}`).ok) return { up: homeUpstream(hero, home), config: [] };
+	if (!runGit(hero.dir, "merge-base", up.ref, `refs/heads/${home}`).ok) return { up: homeTarget(hero, home), config: [] };
 	return { up, adopted: `jump: ${home} had no upstream; set it to origin/${trunk}, which it is cut from`, config: [[`branch.${home}.remote`, "origin"], [`branch.${home}.merge`, `refs/heads/${trunk}`]] };
 }
 
-/** Fetches a branch's upstream and reads its sha once, which every lease and range is built on, and the nosedive refs from origin; refuses when either fails, rather than go on with a tracking ref gone stale. */
+/** Fetches a home's record target and reads its sha once, which every lease and range is built on, and the nosedive refs from origin; refuses when either fails, rather than go on with a tracking ref gone stale. */
 export function fetchHome(hero: Hero, up: Upstream): Sha {
 	const ref = `refs/heads/${up.name}`;
 	let tip: Sha | null | undefined;
@@ -277,12 +330,44 @@ function planHomeOnto(hero: Hero, home: string, up: Upstream, upstream: Sha): Om
 	const old = must(hero.dir, "rev-parse", `refs/heads/${home}`);
 	const ahead = ownedRange(hero.dir, upstream, old);
 	const others = ahead.filter((commit) => !commit.own);
+	const rewritten = others.length > 0 ? rewriteRefusal(hero, home, up, upstream, old, ahead) : undefined;
+	if (rewritten) throw new Error(rewritten);
 	if (others.length > 0) throw new Error(`${home} holds ${others.length} commit${others.length === 1 ? "" : "s"} ${up.remote}/${up.name} lacks that nosedive did not commit: push or drop ${others.length === 1 ? "it" : "them"} first:\n  ${listed(others).join("\n  ")}`);
 	if (must(hero.dir, "rev-list", "--count", `${old}..${upstream}`) === "0") return { home, up, old, upstream, tip: old, set: new Set(ahead.map((commit) => commit.sha)), ahead };
 	if (ahead.some((commit) => commit.merge)) throw new Error(`${home} holds a merge commit ${up.remote}/${up.name} lacks, which is not replayed onto a moved upstream: push or drop it first`);
 	const replayed = replay(hero.dir, ahead.map((commit) => commit.sha), upstream);
 	if ("conflict" in replayed) throw new Error(`the ${ahead.length} commit${ahead.length === 1 ? "" : "s"} nosedive made on ${home} conflict${ahead.length === 1 ? "s" : ""} with ${up.remote}/${up.name} as it moved, so nothing was changed: push or drop ${ahead.length === 1 ? "it" : "them"} first: ${replayed.conflict}`);
 	return { home, up, old, upstream, tip: replayed.tip, set: replayed.made, ahead };
+}
+
+/**
+ * On a split home whose record target was rewritten (the pilot rebased the pilot branch onto main and force pushed it) since the
+ * home last had it, the refusal naming that rewrite and the reset: every commit the home holds that nosedive did not make is on the
+ * target under another hash (`git cherry` marks it `-`). Legacy never resets a home itself. Nothing for any other home: an unpushed
+ * rebase holds main's commits, which the target lacks, and is refused as any commit nosedive did not make.
+ */
+export function rewriteRefusal(hero: Hero, home: string, up: Upstream, target: Sha, old: Sha, ahead: { sha: string; subject: string; own: boolean }[]): string | undefined {
+	if (!isSplit(hero, home)) return undefined;
+	const marks = new Map(runGit(hero.dir, "cherry", target, old).text.split("\n").filter(Boolean).map((line) => [line.slice(2), line[0]] as const));
+	const others = ahead.filter((commit) => !commit.own);
+	if (others.length === 0 || !others.every((commit) => marks.get(commit.sha) === "-")) return undefined;
+	const moved = ahead.filter((commit) => marks.get(commit.sha) === "-").length;
+	const fresh = ahead.filter((commit) => marks.get(commit.sha) !== "-");
+	const to = `${up.remote}/${up.name}`;
+	return [
+		`${to} was rewritten (rebased and force pushed) since ${home} last had it: ${home} holds the old copies of ${moved} commit${moved === 1 ? "" : "s"} ${to} now holds under other hashes, so nothing was changed.`,
+		`Legacy never resets a home: with no dive on deck, from the checkout on ${home}, reset it onto the rewritten branch: git reset --keep ${resetPoint(hero, up, target)}${fresh.length > 0 ? `, then cherry-pick the ${fresh.length} commit${fresh.length === 1 ? "" : "s"} nosedive made there that ${to} lacks:\n  ${listed(fresh).join("\n  ")}` : ""}`,
+	].join("\n");
+}
+
+/**
+ * What the rewrite refusal's reset names: the target's own remote-tracking ref (`%(push)`, where its push remote's fetch refspec
+ * maps it: `origin/nosedive/pilot/<pilot>` in the runbook's setup, never `<pushRemote>/<name>`) when it holds the tip just fetched;
+ * else that tip's sha, so the reset never lands on a stale or missing ref. Legacy moves no ref to make it resolve.
+ */
+function resetPoint(hero: Hero, up: Upstream, target: Sha): string {
+	const tracking = runGit(hero.dir, "rev-parse", "--verify", "-q", `${up.ref}^{commit}`);
+	return tracking.ok && tracking.text === target && up.ref.startsWith("refs/remotes/") ? up.ref.slice("refs/remotes/".length) : target;
 }
 
 /** The remote update that publishes a home plan's commits and, last, a record on top of them. */
@@ -1074,7 +1159,7 @@ function putDownOnce(dive: Dive, version: string, command: string, record: (done
 	const { hero, home } = dive;
 	const id = String(dive.doc.fm.id);
 	const own = diveRef(hero, id);
-	const up = homeUpstream(hero, home);
+	const up = homeTarget(hero, home);
 	// Fetched so every dive ref's commit is here: diveRefs orders them by commit time.
 	const upstream = fetchHome(hero, up);
 	// A home commit that is not nosedive's, or one that conflicts, is refused before anything is pushed (jump-publishes-nosedive-committed).
@@ -1166,7 +1251,7 @@ function complaint(text: string): string {
 }
 
 /**
- * Puts a turn's commit, which pass made on the dive branch, on the dive's home and pushes the home to its upstream
+ * Puts a turn's commit, which pass made on the dive branch, on the dive's home and pushes the home to its record target
  * (turn-reaches-home-how): the home is not checked out, so its ref moves and no file does. Pushed with whatever a failed
  * turn left unpushed beneath it, nosedive's only, replayed onto the upstream as fetched. The push is leased on that fetch;
  * a lease that finds the remote moved plans again, three times. Refused while the home holds a commit its upstream lacks
@@ -1177,7 +1262,12 @@ export function putTurnOnHome(hero: Hero, home: string, commit: string): TurnOut
 	const dir = hero.dir;
 	const ref = `refs/heads/${home}`;
 	if (runGit(dir, "worktree", "list", "--porcelain").text.split("\n").some((line) => line.trim() === `branch ${ref}`)) return { kind: "dive-branch-only", why: `${home} is checked out in another worktree, which a moved branch would leave confused` };
-	const up = upstreamOf(hero, home);
+	let up: Upstream | undefined;
+	try {
+		up = recordTarget(hero, home);
+	} catch (error) {
+		return { kind: "dive-branch-only", why: (error as Error).message };
+	}
 	const to = up ? `${up.remote}/${up.name}` : home;
 	const keep = (why: string): TurnOutcome => {
 		const before = must(dir, "rev-parse", ref);
@@ -1186,7 +1276,7 @@ export function putTurnOnHome(hero: Hero, home: string, commit: string): TurnOut
 		const done = commitPlan({ steps: [{ repo: "hero", dir, local: { moves: [{ ref, old: before, new: picked.tip }] } }] }, "turn");
 		return done.ok ? { kind: "unpushed", why, to } : { kind: "dive-branch-only", why: describeRefusal(done.refusal) };
 	};
-	if (!up) return keep(`${home} has no upstream`);
+	if (!up) return keep(`${home} has no upstream or push target`);
 	let why = "";
 	for (let tries = 0; tries < 3; tries++) {
 		let upstream: Sha | null | undefined;
@@ -1199,6 +1289,8 @@ export function putTurnOnHome(hero: Hero, home: string, commit: string): TurnOut
 		const before = must(dir, "rev-parse", ref);
 		const ahead = ownedRange(dir, upstream, before);
 		const others = ahead.filter((each) => !each.own);
+		const rewritten = others.length > 0 ? rewriteRefusal(hero, home, up, upstream, before, ahead) : undefined;
+		if (rewritten) return { kind: "dive-branch-only", why: rewritten };
 		if (others.length > 0) return { kind: "dive-branch-only", why: `${home} holds ${others.length} commit${others.length === 1 ? "" : "s"} ${to} lacks that nosedive did not commit, which a push would publish: push or drop ${others.length === 1 ? "it" : "them"} first` };
 		const replayed = replay(dir, [...ahead.map((each) => each.sha), commit], upstream);
 		if ("conflict" in replayed) return { kind: "dive-branch-only", why: `it conflicts with ${home}: ${replayed.conflict}` };

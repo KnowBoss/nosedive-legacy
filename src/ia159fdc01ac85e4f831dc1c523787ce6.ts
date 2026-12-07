@@ -2,7 +2,7 @@ import type { Args, Ctx } from "nosedive-core";
 import { i01a1335485c67c95b7efdf2f0e03cfd6 as findBridge } from "nosedive-core";
 import { docAt } from "nosedive-core";
 import { ownScopes } from "./i01a204ebcf5f70688426370343467752.ts";
-import { i01a1c72ba0a67a64836f167c23ffa097 as diveOnDeck, assertHeld, carry, dropRenderSentinels, emailOf, fetchHome, heroBranch, homeUpdate, homeUpstream, keyOf, openDives, planHome, putDown, recordOn, replanning, scopesWith, type Dive } from "./i01a1c72ba0a67a64836f167c23ffa097.ts";
+import { i01a1c72ba0a67a64836f167c23ffa097 as diveOnDeck, assertHeld, carry, dropRenderSentinels, emailOf, fetchHome, heroBranch, homeUpdate, homeTarget, keyOf, openDives, planHome, putDown, recordOn, replanning, scopesWith, type Dive } from "./i01a1c72ba0a67a64836f167c23ffa097.ts";
 
 export async function ia159fdc01ac85e4f831dc1c523787ce6(args: Args, ctx: Ctx): Promise<void> {
 	const reason = String(args.reason ?? "").trim();
@@ -26,7 +26,7 @@ export async function ia159fdc01ac85e4f831dc1c523787ce6(args: Args, ctx: Ctx): P
 	if (doc && refused.length > 0) {
 		await replanning(() => {
 			const home = dive?.home ?? heroBranch(hero);
-			const up = homeUpstream(hero, home);
+			const up = homeTarget(hero, home);
 			const plan = planHome(hero, home, up, fetchHome(hero, up));
 			const rel = keyOf(hero, doc);
 			const there = docAt(hero.dir, plan.tip, rel);

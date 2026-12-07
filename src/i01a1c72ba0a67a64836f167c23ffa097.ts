@@ -356,8 +356,18 @@ export function rewriteRefusal(hero: Hero, home: string, up: Upstream, target: S
 	const to = `${up.remote}/${up.name}`;
 	return [
 		`${to} was rewritten (rebased and force pushed) since ${home} last had it: ${home} holds the old copies of ${moved} commit${moved === 1 ? "" : "s"} ${to} now holds under other hashes, so nothing was changed.`,
-		`Legacy never resets a home: with no dive on deck, from the checkout on ${home}, reset it onto the rewritten branch: git reset --keep ${to}${fresh.length > 0 ? `, then cherry-pick the ${fresh.length} commit${fresh.length === 1 ? "" : "s"} nosedive made there that ${to} lacks:\n  ${listed(fresh).join("\n  ")}` : ""}`,
+		`Legacy never resets a home: with no dive on deck, from the checkout on ${home}, reset it onto the rewritten branch: git reset --keep ${resetPoint(hero, up, target)}${fresh.length > 0 ? `, then cherry-pick the ${fresh.length} commit${fresh.length === 1 ? "" : "s"} nosedive made there that ${to} lacks:\n  ${listed(fresh).join("\n  ")}` : ""}`,
 	].join("\n");
+}
+
+/**
+ * What the rewrite refusal's reset names: the target's own remote-tracking ref (`%(push)`, where its push remote's fetch refspec
+ * maps it: `origin/nosedive/pilot/<pilot>` in the runbook's setup, never `<pushRemote>/<name>`) when it holds the tip just fetched;
+ * else that tip's sha, so the reset never lands on a stale or missing ref. Legacy moves no ref to make it resolve.
+ */
+function resetPoint(hero: Hero, up: Upstream, target: Sha): string {
+	const tracking = runGit(hero.dir, "rev-parse", "--verify", "-q", `${up.ref}^{commit}`);
+	return tracking.ok && tracking.text === target && up.ref.startsWith("refs/remotes/") ? up.ref.slice("refs/remotes/".length) : target;
 }
 
 /** The remote update that publishes a home plan's commits and, last, a record on top of them. */

@@ -1121,10 +1121,25 @@ test("after the pilot rebases a split home onto main and force pushes it, the lo
 	git(f.hero, "switch", "-q", "feat");
 	const featTip = git(f.hero, "rev-parse", "feat");
 	const pilotTip = onOrigin(f, `refs/heads/${PILOT_BRANCH}`);
-	await assert.rejects(jump({ ref: f.featId }, f.ctx), new RegExp(`^Error: ${TARGET} was rewritten \\(rebased and force pushed\\) since feat last had it: feat holds the old copies of \\d+ commits? ${TARGET} now holds under other hashes, so nothing was changed\\.\\nLegacy never resets a home: with no dive on deck, from the checkout on feat, reset it onto the rewritten branch: git reset --keep ${TARGET}$`));
-	assert.equal(git(f.hero, "rev-parse", "feat"), featTip, "feat is never reset");
-	assert.equal(onOrigin(f, `refs/heads/${PILOT_BRANCH}`), pilotTip, "nor anything pushed");
-	git(f.hero, "reset", "-q", "--keep", TARGET);
+	const refusal = async () => {
+		let message = "";
+		await assert.rejects(jump({ ref: f.featId }, f.ctx), (error: Error) => ((message = error.message), true));
+		assert.equal(git(f.hero, "rev-parse", "feat"), featTip, "feat is never reset");
+		assert.equal(onOrigin(f, `refs/heads/${PILOT_BRANCH}`), pilotTip, "nor anything pushed");
+		return message;
+	};
+	const refused = (to: string) => new RegExp(`^${TARGET} was rewritten \\(rebased and force pushed\\) since feat last had it: feat holds the old copies of \\d+ commits? ${TARGET} now holds under other hashes, so nothing was changed\\.\\nLegacy never resets a home: with no dive on deck, from the checkout on feat, reset it onto the rewritten branch: git reset --keep ${to}$`);
+	// The reset names the target's tracking ref, where the runbook's fetch refspec maps it, never <pushRemote>/<name>; left stale on
+	// the old history, the jump's fetch brings it to the rewritten tip before it is named.
+	const tracking = `origin/${PILOT_BRANCH}`;
+	git(f.hero, "update-ref", `refs/remotes/${tracking}`, old);
+	const message = await refusal();
+	assert.match(message, refused(tracking));
+	assert.equal(git(f.hero, "rev-parse", tracking), pilotTip, "the named ref holds the rewritten tip");
+	// Run the reset exactly as printed, with no other ref to lean on: it reaches the rewritten tip.
+	git(f.hero, "update-ref", "-d", `refs/remotes/${TARGET}`);
+	git(f.hero, ...(/: git (reset --keep \S+)$/.exec(message)![1]!.split(" ")));
+	assert.equal(git(f.hero, "rev-parse", "feat"), pilotTip, "the printed reset puts feat on the rewritten tip");
 	const next = f.plan("From the feat branch");
 	await jump({ ref: next }, f.ctx);
 	assert.deepEqual(pilotLog(f), ["jump"], "reset, the feat branch records again");

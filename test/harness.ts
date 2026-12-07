@@ -133,9 +133,31 @@ export function fixture(label: string) {
 /**
  * A hero for the work loop, wearing legacy and not work, as work's tests made one at 260eb82: by its config, registering
  * one repo, `data`, in .nosedive/repos, with a feat on it, writable unless `readOnly`: under its one root in kb, or with
- * `roots`, under a second root in ./docs. Its upstream is a bare repo, so the loop's records push.
+ * `roots`, under a second root in ./docs. Its upstream is a bare repo, so the loop's records push. `split` puts the hero on
+ * `bridge`, tracking origin/main and pushing to the pilot branch (push-target).
  */
-export function loopFixture(label: string, options: { readOnly?: boolean; roots?: boolean; ownScope?: boolean } = {}) {
+/** The pilot branch a split home records to (push-target). */
+export const PILOT_BRANCH = "nosedive/pilot/pat";
+
+/**
+ * Splits a home as the runbook sets one up: it tracks origin/main and a `pilot` remote's push refspec sends it to the pilot branch,
+ * which `pilot` fetches to origin's tracking ref. A second home on the same checkout adds only its own refspec and branch config.
+ */
+export function splitHome(dir: string, branch: string, to = `refs/heads/${PILOT_BRANCH}`): void {
+	const remotes = git(dir, "remote").split("\n");
+	if (!remotes.includes("pilot")) {
+		git(dir, "remote", "add", "pilot", git(dir, "remote", "get-url", "origin"));
+		git(dir, "config", "remote.pilot.fetch", `+refs/heads/${PILOT_BRANCH}:refs/remotes/origin/${PILOT_BRANCH}`);
+		git(dir, "config", "remote.pilot.skipFetchAll", "true");
+	}
+	git(dir, "config", "--add", "remote.pilot.push", `refs/heads/${branch}:${to}`);
+	git(dir, "config", `branch.${branch}.pushRemote`, "pilot");
+	git(dir, "config", `branch.${branch}.rebase`, "true");
+	git(dir, "fetch", "-q", "origin");
+	git(dir, "branch", "-q", "--set-upstream-to", "origin/main", branch);
+}
+
+export function loopFixture(label: string, options: { readOnly?: boolean; roots?: boolean; ownScope?: boolean; split?: boolean } = {}) {
 	const dir = tempDir(label);
 	const remote = join(dir, "data.git");
 	git(dir, "init", "-q", "--bare", "-b", "main", remote);
@@ -182,6 +204,14 @@ export function loopFixture(label: string, options: { readOnly?: boolean; roots?
 	git(hero, "commit", "-q", "-m", "seed");
 	git(hero, "push", "-q", "-u", "origin", "HEAD:main");
 	if (options.ownScope) git(hero, "push", "-q", "origin", "HEAD:refs/heads/work/ideas");
+	// Split: the home is `bridge`, tracking origin/main, its records going to the pilot branch (push-target).
+	const home = options.split ? "bridge" : "main";
+	const published = options.split ? `refs/heads/${PILOT_BRANCH}` : "refs/heads/main";
+	if (options.split) {
+		git(hero, "switch", "-q", "-c", "bridge");
+		git(hero, "push", "-q", "origin", `HEAD:${published}`);
+		splitHome(hero, "bridge");
+	}
 
 	const out: string[] = [];
 	const err: string[] = [];
@@ -204,6 +234,9 @@ export function loopFixture(label: string, options: { readOnly?: boolean; roots?
 		heroRemote,
 		remote,
 		featId,
+		/** The branch the hero's records are made on, and where its origin keeps them: main, or bridge and the pilot branch when split. */
+		home,
+		published,
 		repoId,
 		checkout,
 		ctx,
@@ -241,7 +274,7 @@ export function loopFixture(label: string, options: { readOnly?: boolean; roots?
 			const env = unpushed ? { ...process.env, GIT_COMMITTER_NAME: "nosedive", GIT_COMMITTER_EMAIL: "noreply@nosedive.dev" } : process.env;
 			const committed = spawnSync("git", ["commit", "-q", "-m", "plan a dive"], { cwd: at, env, encoding: "utf8" });
 			if (committed.status !== 0) throw new Error(`plan's commit failed: ${committed.stderr}`);
-			if (!unpushed) git(at, "push", "-q", "origin", "HEAD:main");
+			if (!unpushed) git(at, "push", "-q", "origin", `HEAD:${published}`);
 			return id;
 		},
 		/**
@@ -259,7 +292,7 @@ export function loopFixture(label: string, options: { readOnly?: boolean; roots?
 			linkFrom(opts.from ?? featId, id, `${opts.state ?? "planned"}.dive`);
 			git(hero, "add", "-A");
 			git(hero, "commit", "-q", "-m", "a legacy dive");
-			git(hero, "push", "-q", "origin", "HEAD:main");
+			git(hero, "push", "-q", "origin", `HEAD:${published}`);
 			return id;
 		},
 		linkFrom,

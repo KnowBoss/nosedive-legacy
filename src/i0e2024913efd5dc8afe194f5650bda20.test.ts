@@ -11,9 +11,9 @@ import { ia159fdc01ac85e4f831dc1c523787ce6 as bail } from "./ia159fdc01ac85e4f83
 import { i01a1335480c776ba8945020d0af333eb as mintUuid } from "nosedive-core";
 import { i01a13354894273b1be253424511ba82c as commitFiles } from "nosedive-core";
 import { i01a1335482f876d6808aec457f512e80 as readKbDoc } from "nosedive-core";
-import { loopFixture as fixture, git, tempDir } from "../test/harness.ts";
+import { PILOT_BRANCH, loopFixture as fixture, git, splitHome, tempDir } from "../test/harness.ts";
 import { i01a1335485c67c95b7efdf2f0e03cfd6 as findBridge } from "nosedive-core";
-import { LEGACY_ID, diveBranch, putTurnOnHome, tokenOf, upstreamOf } from "./i01a1c72ba0a67a64836f167c23ffa097.ts";
+import { LEGACY_ID, diveBranch, isSplit, putTurnOnHome, recordTarget, tokenOf, upstreamOf } from "./i01a1c72ba0a67a64836f167c23ffa097.ts";
 
 /** The dive branch a dive jumped from the hero's main has. */
 const branchOf = (f: ReturnType<typeof fixture>, id: string) => diveBranch(tokenOf(findBridge(f.hero)!, "main"), id);
@@ -475,7 +475,7 @@ test("refuses a home with no upstream that is not cut from origin's trunk, so no
 	git(f.hero, "switch", "-q", "--orphan", "local-only");
 	git(f.hero, "checkout", "main", "--", ".");
 	git(f.hero, "commit", "-q", "--allow-empty", "-m", "unrelated");
-	await assert.rejects(jump({ ref: f.featId }, f.ctx), /local-only has no upstream, so the dive's records would be stranded here: push it first, as `git push -u origin local-only`$/);
+	await assert.rejects(jump({ ref: f.featId }, f.ctx), /local-only has no upstream or push target, so the dive's records would be stranded here: push it first, as `git push -u origin local-only`$/);
 	assert.equal(git(f.hero, "symbolic-ref", "--short", "HEAD"), "local-only", "nothing moved");
 });
 
@@ -951,4 +951,196 @@ test("jump keeps the commits of a dive branch it replaces, though HEAD is elsewh
 	const kept = `refs/nosedive-orphans/${f.heroId}/${local}`;
 	assert.equal(git(f.checkout, "rev-parse", kept), local, "the replaced branch's tip is kept");
 	assert.match(f.err.join("\n"), new RegExp(`under ${kept}:`));
+});
+
+// push-target: a split home tracks origin/main and records to the pilot branch its push refspec names.
+
+/** The sha a ref of the hero's origin holds, or "" when it has none. */
+const onOrigin = (f: F, ref: string) => git(f.hero, "ls-remote", "origin", ref).split("\t")[0] ?? "";
+/** The subjects of the pilot branch's last commits on origin, newest first, as `<verb>(` for nosedive's records. */
+const pilotLog = (f: F, count = 1) => git(f.heroRemote, "log", `-${count}`, "--format=%s", PILOT_BRANCH).split("\n").map((line) => /^(\w+)\(/.exec(line)?.[1] ?? line);
+const TARGET = `pilot/${PILOT_BRANCH}`;
+
+test("on a split home, jump, turn, pack, bail and land record to the pilot branch, land its hero commits too, and origin/main never moves", async () => {
+	const f = fixture("split-loop", { split: true });
+	const hero = findBridge(f.hero)!;
+	const trunk = originMain(f);
+	assert.equal(isSplit(hero, "bridge"), true);
+	assert.deepEqual(recordTarget(hero, "bridge"), { remote: "pilot", name: PILOT_BRANCH, ref: `refs/remotes/origin/${PILOT_BRANCH}` });
+	assert.deepEqual(upstreamOf(hero, "bridge"), { remote: "origin", name: "main", ref: "refs/remotes/origin/main" }, "it tracks main");
+
+	const planned = f.plan("Unpushed", true);
+	await jump({ ref: planned }, f.ctx);
+	const id = f.onDeck();
+	assert.equal(id, planned);
+	assert.match(f.out.join("\n"), new RegExp(`jump: published 1 commit nosedive made on bridge to ${TARGET} with its record:`), "the message names the target");
+	assert.deepEqual(pilotLog(f, 2), ["jump", "plan a dive"]);
+	own(f.hero, "turn.md", "a turn\n", "a turn");
+	const outcome = putTurnOnHome(hero, "bridge", git(f.hero, "rev-parse", "HEAD"));
+	assert.equal(outcome.kind, "pushed");
+	assert.equal("to" in outcome ? outcome.to : "", TARGET);
+	assert.deepEqual(pilotLog(f), ["a turn"]);
+	writeFileSync(join(f.hero, "NOTE.md"), "hero work\n");
+	git(f.hero, "add", "NOTE.md");
+	git(f.hero, "commit", "-q", "-m", "hero note");
+	const work = f.commit("idea.md", "an idea\n");
+	await pack({}, f.ctx);
+	assert.equal(git(f.hero, "symbolic-ref", "--short", "HEAD"), "bridge", "packed, home");
+	assert.deepEqual(pilotLog(f), ["pack"]);
+	await jump({ ref: id }, f.ctx);
+	assert.equal(git(f.checkout, "rev-parse", "HEAD"), work);
+	await land({}, f.ctx);
+	assert.deepEqual(pilotLog(f, 2), ["land", "hero note"], "the hero's work and the record on the pilot branch");
+	assert.match(f.doc(id), new RegExp(`- hero: 1 commit onto bridge, pushed to ${TARGET}\\n`), "land names the target");
+	assert.equal(git(f.remote, "log", "-1", "--format=%s", "work/ideas"), "add idea.md");
+
+	const other = f.plan("Try another way");
+	await jump({ ref: other }, f.ctx);
+	await bail({ reason: "a dead end" }, f.ctx);
+	assert.deepEqual(pilotLog(f), ["bail"]);
+	assert.equal(f.relOf(f.featId, other), "bailed.dive");
+	assert.equal(originMain(f), trunk, "origin/main never moved");
+	assert.equal(git(f.hero, "config", "branch.bridge.merge"), "refs/heads/main", "and bridge still tracks it");
+	assert.equal(git(f.hero, "rev-parse", "bridge"), onOrigin(f, `refs/heads/${PILOT_BRANCH}`), "the home is the pilot branch's tip");
+});
+
+test("a home with no explicit push target records to its upstream whatever push.default says, and a push refspec that maps another branch splits nothing", () => {
+	const f = fixture("split-plain");
+	const hero = findBridge(f.hero)!;
+	const up = { remote: "origin", name: "main", ref: "refs/remotes/origin/main" };
+	for (const mode of ["simple", "upstream", "current", "matching", "nothing"]) {
+		git(f.hero, "config", "push.default", mode);
+		assert.equal(isSplit(hero, "main"), false, mode);
+		assert.deepEqual(recordTarget(hero, "main"), up, mode);
+	}
+	git(f.hero, "config", "--unset", "push.default");
+	git(f.hero, "config", "branch.main.pushRemote", "origin");
+	git(f.hero, "config", "--add", "remote.origin.push", "refs/heads/other:refs/heads/elsewhere");
+	assert.equal(isSplit(hero, "main"), false, "a refspec that maps another branch");
+	assert.deepEqual(recordTarget(hero, "main"), up);
+	git(f.hero, "config", "--add", "remote.origin.push", "refs/heads/main:refs/heads/main");
+	assert.equal(isSplit(hero, "main"), false, "an explicit refspec onto the upstream itself is no split");
+	assert.deepEqual(recordTarget(hero, "main"), up);
+});
+
+test("a home with an explicit push target and no upstream records there and adopts nothing", async () => {
+	const f = fixture("split-no-upstream", { split: true });
+	git(f.hero, "branch", "-q", "--unset-upstream", "bridge");
+	await jump({ ref: f.featId }, f.ctx);
+	assert.deepEqual(pilotLog(f), ["jump"]);
+	assert.doesNotMatch(f.out.join("\n"), /had no upstream/);
+	assert.equal(spawnSync("git", ["config", "branch.bridge.merge"], { cwd: f.hero, encoding: "utf8" }).stdout.trim(), "", "no upstream adopted");
+});
+
+test("the hard trunk guard: on a split home whose refspec sends it to its upstream or origin's trunk, jump, turn, pack, bail and land are refused before anything is pushed", async () => {
+	const f = fixture("split-guard", { split: true });
+	const hero = findBridge(f.hero)!;
+	const good = `refs/heads/bridge:refs/heads/${PILOT_BRANCH}`;
+	const aim = (to: string) => git(f.hero, "config", "--replace-all", "remote.pilot.push", `refs/heads/bridge:refs/heads/${to}`);
+	const remoteRefs = () => git(f.heroRemote, "for-each-ref", "--format=%(refname) %(objectname)");
+	const upstreamGuard = /bridge is split, and its push refspec sends its records to pilot\/main, which is its upstream, origin\/main: nosedive never records there from a split home, so nothing was pushed/;
+
+	aim("main");
+	let before = remoteRefs();
+	await assert.rejects(jump({ ref: f.featId }, f.ctx), upstreamGuard);
+	assert.equal(git(f.hero, "symbolic-ref", "--short", "HEAD"), "bridge");
+	assert.equal(remoteRefs(), before, "jump pushed nothing");
+
+	git(f.hero, "config", "--replace-all", "remote.pilot.push", good);
+	await jump({ ref: f.featId }, f.ctx);
+	const deck = git(f.hero, "symbolic-ref", "--short", "HEAD");
+	aim("main");
+	before = remoteRefs();
+	own(f.hero, "turn.md", "a turn\n", "a turn");
+	const outcome = putTurnOnHome(hero, "bridge", git(f.hero, "rev-parse", "HEAD"));
+	assert.equal(outcome.kind, "dive-branch-only");
+	assert.match("why" in outcome ? outcome.why : "", upstreamGuard);
+	f.commit("idea.md", "an idea\n");
+	await assert.rejects(pack({}, f.ctx), upstreamGuard);
+	await assert.rejects(bail({ reason: "no" }, f.ctx), upstreamGuard);
+	await assert.rejects(land({}, f.ctx), upstreamGuard);
+	assert.equal(git(f.hero, "symbolic-ref", "--short", "HEAD"), deck, "the dive still on deck");
+	assert.equal(remoteRefs(), before, "nothing pushed");
+
+	// Origin's trunk, when the upstream is another branch.
+	git(f.hero, "push", "-q", "origin", "refs/remotes/origin/main:refs/heads/next");
+	git(f.hero, "fetch", "-q", "origin");
+	git(f.hero, "branch", "-q", "--set-upstream-to", "origin/next", "bridge");
+	await assert.rejects(pack({}, f.ctx), /which is origin's trunk, main: nosedive never records there from a split home/);
+	git(f.hero, "branch", "-q", "--set-upstream-to", "origin/main", "bridge");
+	git(f.hero, "config", "--replace-all", "remote.pilot.push", good);
+	await pack({}, f.ctx);
+	assert.deepEqual(pilotLog(f, 2), ["pack", "jump"], "fixed, pack records; the refused turn stayed on the dive branch");
+});
+
+test("after the pilot rebases a split home onto main and force pushes it, the loop works on the rewritten pilot branch, a packed dive re-jumps onto it, and another home on the old history is refused, never reset", async () => {
+	const f = fixture("split-rewrite", { split: true });
+	// The pilot's own commit, pushed by hand to the pilot branch, as a feat's commits are.
+	writeFileSync(join(f.hero, "PILOT.md"), "the pilot's\n");
+	git(f.hero, "add", "PILOT.md");
+	git(f.hero, "commit", "-q", "-m", "the pilot's own");
+	git(f.hero, "push", "-q", "pilot", "bridge");
+	// A feat worktree's branch, recording to the same pilot branch, on this history.
+	git(f.hero, "branch", "-q", "feat", "bridge");
+	splitHome(f.hero, "feat");
+	await jump({ ref: f.featId }, f.ctx);
+	const id = f.onDeck();
+	writeFileSync(join(f.hero, "NOTE.md"), "hero work\n");
+	git(f.hero, "add", "NOTE.md");
+	git(f.hero, "commit", "-q", "-m", "hero note");
+	const work = f.commit("idea.md", "an idea\n");
+	await pack({}, f.ctx);
+
+	// Main moves; with no dive on deck the pilot rebases bridge onto it and force pushes it to the pilot branch.
+	const moved = other(f).push("MAIN.md", "main moved\n");
+	const old = onOrigin(f, `refs/heads/${PILOT_BRANCH}`);
+	git(f.hero, "pull", "-q", "--rebase");
+	git(f.hero, "push", "-q", "--force-with-lease", "pilot", "bridge");
+	const rewritten = onOrigin(f, `refs/heads/${PILOT_BRANCH}`);
+	assert.equal(spawnSync("git", ["merge-base", "--is-ancestor", old, rewritten], { cwd: f.hero }).status, 1, "the pilot branch was rewritten");
+	assert.equal(originMain(f), moved);
+
+	// The packed dive re-jumps onto it, its hero work replayed, and every record goes on it.
+	await jump({ ref: id }, f.ctx);
+	assert.equal(git(f.hero, "log", "-1", "--format=%s"), "hero note", "the packed hero work replayed");
+	assert.equal(git(f.checkout, "rev-parse", "HEAD"), work);
+	assert.equal(spawnSync("git", ["merge-base", "--is-ancestor", rewritten, onOrigin(f, `refs/heads/${PILOT_BRANCH}`)], { cwd: f.hero }).status, 0, "the jump fast-forwards the rewritten branch");
+	own(f.hero, "turn.md", "a turn\n", "a turn");
+	assert.equal(putTurnOnHome(findBridge(f.hero)!, "bridge", git(f.hero, "rev-parse", "HEAD")).kind, "pushed");
+	await pack({}, f.ctx);
+	await jump({ ref: id }, f.ctx);
+	await land({}, f.ctx);
+	assert.deepEqual(pilotLog(f, 2), ["land", "hero note"]);
+	const planned = f.plan("Then another");
+	await jump({ ref: planned }, f.ctx);
+	await bail({ reason: "not needed" }, f.ctx);
+	assert.deepEqual(pilotLog(f), ["bail"]);
+	assert.equal(originMain(f), moved, "main moved only by the other clone");
+
+	// The feat branch still holds the old history: refused, naming the rewrite and the reset, and left as it was.
+	git(f.hero, "switch", "-q", "feat");
+	const featTip = git(f.hero, "rev-parse", "feat");
+	const pilotTip = onOrigin(f, `refs/heads/${PILOT_BRANCH}`);
+	await assert.rejects(jump({ ref: f.featId }, f.ctx), new RegExp(`^Error: ${TARGET} was rewritten \\(rebased and force pushed\\) since feat last had it: feat holds the old copies of \\d+ commits? ${TARGET} now holds under other hashes, so nothing was changed\\.\\nLegacy never resets a home: with no dive on deck, from the checkout on feat, reset it onto the rewritten branch: git reset --keep ${TARGET}$`));
+	assert.equal(git(f.hero, "rev-parse", "feat"), featTip, "feat is never reset");
+	assert.equal(onOrigin(f, `refs/heads/${PILOT_BRANCH}`), pilotTip, "nor anything pushed");
+	git(f.hero, "reset", "-q", "--keep", TARGET);
+	const next = f.plan("From the feat branch");
+	await jump({ ref: next }, f.ctx);
+	assert.deepEqual(pilotLog(f), ["jump"], "reset, the feat branch records again");
+});
+
+test("an unpushed rebase of a split home onto main is refused by the next jump, as any commit nosedive did not make", async () => {
+	const f = fixture("split-unpushed-rebase", { split: true });
+	writeFileSync(join(f.hero, "PILOT.md"), "the pilot's\n");
+	git(f.hero, "add", "PILOT.md");
+	git(f.hero, "commit", "-q", "-m", "the pilot's own");
+	git(f.hero, "push", "-q", "pilot", "bridge");
+	other(f).push("MAIN.md", "main moved\n");
+	git(f.hero, "pull", "-q", "--rebase");
+	const tip = git(f.hero, "rev-parse", "bridge");
+	const pilotTip = onOrigin(f, `refs/heads/${PILOT_BRANCH}`);
+	await assert.rejects(jump({ ref: f.featId }, f.ctx), new RegExp(`bridge holds 2 commits ${TARGET} lacks that nosedive did not commit: push or drop them first`));
+	assert.equal(git(f.hero, "rev-parse", "bridge"), tip);
+	assert.equal(onOrigin(f, `refs/heads/${PILOT_BRANCH}`), pilotTip);
 });

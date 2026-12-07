@@ -13,7 +13,7 @@ import { i01a13c760de87562b4738946402010b8 as checkoutPath } from "nosedive-core
 import { i01a147171f057d019118aaa1f269f5fd as findKind } from "nosedive-core";
 import { i01a18e2a3b4b798d98068d4778a158e6 as docKind } from "nosedive-core";
 import { pinOf } from "nosedive-core";
-import { LEGACY_ID, Stale, carry, describeDive, dropRenderSentinels, diveBranch, diveBranches, diveLinks, emailOf, featIdOf, fetchAll, fetchHome, heroBranch, heroDoc, homeOf, homeUpdate, homeUpstream, isDive as isLegacyDive, isDiveRef, isOver, isWip, keepOrphans, keyOf, metaOf, openDives, parseDiveBranch, patchWarnings, planHome, readScopes, recordOn, replanning, repoDoc, resolveUpstream, scopesWith, stateLinksOf, swapIgnored, tokenOf, trunkOf, type HomePlan, type Hung, type ScopeEntry, type State } from "./i01a1c72ba0a67a64836f167c23ffa097.ts";
+import { LEGACY_ID, Stale, carry, describeDive, dropRenderSentinels, diveBranch, diveBranches, diveLinks, emailOf, featIdOf, fetchAll, fetchHome, heroBranch, heroDoc, homeOf, homeUpdate, homeTarget, isDive as isLegacyDive, isDiveRef, isOver, isWip, keepOrphans, keyOf, metaOf, openDives, parseDiveBranch, patchWarnings, planHome, readScopes, recordOn, replanning, repoDoc, resolveTarget, scopesWith, stateLinksOf, swapIgnored, tokenOf, trunkOf, type HomePlan, type Hung, type ScopeEntry, type State } from "./i01a1c72ba0a67a64836f167c23ffa097.ts";
 import type { Doc, Hero } from "./i01a1c72ba0b57a0c80e3fdd641d001a8.ts";
 import { i01a204ebcf5f70688426370343467752 as refuseOwnScopes } from "./i01a204ebcf5f70688426370343467752.ts";
 import { i01a1c72ba0c37d27a058e908481307c3 as runGit } from "./i01a1c72ba0c37d27a058e908481307c3.ts";
@@ -95,7 +95,7 @@ async function jumpOnce(args: Args, ctx: Ctx): Promise<void> {
 			if (dirty) throw new Error("the hero has uncommitted changes, and jump switches its branch: commit them first (jump-needs-clean-tree)");
 			const wanted = typeof args.ref === "string" ? args.ref.replace(LISTED, "$1").toLowerCase() : undefined;
 			// The home onto its upstream, locally: nothing is pushed and no config is written until the commit.
-			const resolved = resolveUpstream(hero, home);
+			const resolved = resolveTarget(hero, home);
 			adopted = { message: resolved.adopted, config: resolved.config };
 			homePlan = planHome(hero, home, resolved.up, fetchHome(hero, resolved.up));
 			if (homePlan.tip !== homePlan.old) {

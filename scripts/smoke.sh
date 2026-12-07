@@ -16,6 +16,12 @@ nd() { node "$CORE_DIR/dist/cli.js" "$@"; }
 step() { printf '\n== %s\n' "$*"; }
 fail() { printf 'smoke failed: %s\n' "$*" >&2; exit 1; }
 has() { grep -q "$2" "$1" || fail "$3 (no \`$2\` in ${1#"$W"/})"; }
+# Core's pre-push hook blocks crud: commits: when any is since <base>, squash all since <base> into one feat(<name>): commit, as a pilot would.
+squash_crud() {
+	git log --format=%s "$1..HEAD" | grep -q '^crud:' || return 0
+	git reset -q --soft "$1"
+	git commit -q -m "$2"
+}
 
 step "core $(git -C "$CORE_DIR" rev-parse --short HEAD), legacy $(git -C "$LEGACY_DIR" rev-parse --short HEAD)"
 
@@ -42,6 +48,7 @@ git remote add origin "$W/hero.git"
 git config user.name Smoke
 git config user.email smoke@example.com
 git commit -q --allow-empty -m init
+INIT=$(git rev-parse HEAD)
 nd seed --workspace
 ROOT=$(sed -n 's/^  - //p' .nosedive/config.yaml | tail -1)
 ROOT_DIR=$(dirname "$ROOT")
@@ -60,6 +67,7 @@ for doc in "$FEAT" "$OTHER"; do
 done
 printf '%s:\n  rel: .cape\n  ref: %s\n%s:\n  rel: work.feat\n%s:\n  rel: work.feat\n' "$LEGACY" "$LEGACY_COMMIT" "$FEAT" "$OTHER" | nd crud "$ROOT_ID" --links -
 FEAT=$(quid "$FEAT") OTHER=$(quid "$OTHER")
+squash_crud "$INIT" "feat(smoke): register legacy and data, wear legacy, add two goals"
 git push -q -u origin main
 
 step "seed again: core builds legacy and runs its migrations"

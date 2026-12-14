@@ -13,7 +13,7 @@ import { i01a13c760de87562b4738946402010b8 as checkoutPath } from "nosedive-core
 import { i01a147171f057d019118aaa1f269f5fd as findKind } from "nosedive-core";
 import { i01a18e2a3b4b798d98068d4778a158e6 as docKind } from "nosedive-core";
 import { pinOf } from "nosedive-core";
-import { LEGACY_ID, Stale, carry, describeDive, dropRenderSentinels, diveBranch, diveBranches, diveLinks, emailOf, featIdOf, fetchAll, fetchHome, heroBranch, heroDoc, homeOf, homeUpdate, homeTarget, isDive as isLegacyDive, isDiveRef, isOver, isWip, keepOrphans, keyOf, metaOf, openDives, parseDiveBranch, patchWarnings, planHome, readScopes, recordOn, replanning, repoDoc, resolveTarget, scopesWith, stateLinksOf, swapIgnored, tokenOf, trunkOf, type HomePlan, type Hung, type ScopeEntry, type State } from "./i01a1c72ba0a67a64836f167c23ffa097.ts";
+import { LEGACY_ID, Stale, carry, describeDive, dropRenderSentinels, diveBranch, diveBranches, diveLinks, emailOf, featIdOf, fetchAll, fetchHome, heroBranch, heroDoc, heroDocsNamed, homeOf, homeUpdate, homeTarget, isDive as isLegacyDive, isDiveRef, isOver, isWip, keepOrphans, keyOf, metaOf, openDives, parseDiveBranch, patchWarnings, planHome, readScopes, recordOn, replanning, repoDoc, resolveTarget, scopesWith, stateLinksOf, swapIgnored, tokenOf, trunkOf, type HomePlan, type Hung, type ScopeEntry, type State } from "./i01a1c72ba0a67a64836f167c23ffa097.ts";
 import type { Doc, Hero } from "./i01a1c72ba0b57a0c80e3fdd641d001a8.ts";
 import { i01a204ebcf5f70688426370343467752 as refuseOwnScopes } from "./i01a204ebcf5f70688426370343467752.ts";
 import { i01a1c72ba0c37d27a058e908481307c3 as runGit } from "./i01a1c72ba0c37d27a058e908481307c3.ts";
@@ -27,6 +27,15 @@ type Planned = ScopeEntry & { repo: Doc; name: string; dir: string; shown: strin
 type Mode = "again" | "rebuild" | "record";
 
 const LISTED = /^(?:.*[\\/])?([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.md$/i;
+
+const QUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
+/** The one doc of the hero's a name names, as people and `next` name a feat or a dive; a name two docs share is refused. */
+function namedDoc(hero: Hero, name: string, home: string): Doc | undefined {
+	const found = heroDocsNamed(hero, name);
+	if (found.length > 1) throw new Error(`${found.length} docs are named ${name} in the hero on ${home}, so give the quid of one:\n  ${found.map((doc) => `${String(doc.fm.id)} (${String(doc.fm.kind)})`).join("\n  ")}`);
+	return found[0];
+}
 
 /** The commit a ref names, or null when there is none. */
 function shaOf(dir: string, ref: string): Sha | null {
@@ -108,8 +117,8 @@ async function jumpOnce(args: Args, ctx: Ctx): Promise<void> {
 			const links = diveLinks(hero);
 			const open = openDives(hero, links);
 			if (wanted) {
-				// A doc's path, as next prints it, names it by the quid it ends in (listed-paths-accepted).
-				const found = heroDoc(hero, wanted);
+				// A doc's path, as next prints it, names it by the quid it ends in (listed-paths-accepted); anything else is a name.
+				const found = QUID.test(wanted) ? heroDoc(hero, wanted) : namedDoc(hero, String(args.ref), home);
 				if (!found) throw new Error(`no doc ${String(args.ref)} in the hero on ${home}`);
 				target = found;
 				hung = links.get(String(found.fm.id));

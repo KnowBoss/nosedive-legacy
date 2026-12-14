@@ -941,6 +941,17 @@ export function heroDoc(hero: Hero, id: string): Doc | undefined {
 	return doc?.repoDir === hero.dir ? doc : undefined;
 }
 
+/**
+ * The hero's docs a name names, in its roots and its kb, where its feats and dives live: a name, as people and `next` say
+ * it, finds a doc as its quid does. Several when the name is shared, none when no doc has it.
+ */
+export function heroDocsNamed(hero: Hero, name: string): Doc[] {
+	const dirs = new Set([...hero.roots.map((root) => root.dir), hero.kbDir]);
+	const found = new Map<string, Doc>();
+	for (const dir of dirs) if (existsSync(dir)) for (const doc of listKbDocs(dir)) if (doc.fm.name === name) found.set(String(doc.fm.id), doc);
+	return [...found.values()];
+}
+
 /** The scope's repo doc, which the hero must register. */
 export function repoDoc(hero: Hero, repoId: string): Doc {
 	const repo = heroDoc(hero, repoId);

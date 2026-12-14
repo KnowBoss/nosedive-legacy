@@ -113,6 +113,26 @@ test("takes a doc's path as next prints it, a feat's or a dive's, for its quid (
 	await assert.rejects(jump({ ref: "kb/nope.md" }, f.ctx), /no doc kb\/nope\.md in the hero/);
 });
 
+test("takes a feat's or a dive's name, as people and next say it, in any of the hero's roots; refuses a name two docs share, listing each quid (jump-by-name)", async () => {
+	const f = fixture("jump-by-name", { roots: true });
+	await jump({ ref: "ideas" }, f.ctx);
+	const id = f.onDeck();
+	assert.match(f.doc(f.featId), new RegExp(`- docs/${id}\\.md:\\n {6}rel: jumped\\.dive\\n`), "the feat in the second root, by its name");
+	await pack({}, f.ctx);
+	const name = String(readKbDoc(f.doc(id)).fm.name);
+	await jump({ ref: name }, f.ctx);
+	assert.equal(f.onDeck(), id, "the dive by its name");
+	await pack({}, f.ctx);
+
+	const twin = mintUuid();
+	writeFileSync(join(f.hero, "kb", `${twin}.md`), `---\nkind: memo\nid: ${twin}\nname: ideas\ngist: "Other ideas"\n---\n\n# Ideas\n`);
+	git(f.hero, "add", "-A");
+	git(f.hero, "commit", "-q", "-m", "a second doc named ideas");
+	git(f.hero, "push", "-q", "origin", "main");
+	await assert.rejects(jump({ ref: "ideas" }, f.ctx), (error: Error) => error.message.startsWith("2 docs are named ideas in the hero on main") && error.message.includes(f.featId) && error.message.includes(twin));
+	await assert.rejects(jump({ ref: "no-such-name" }, f.ctx), /no doc no-such-name in the hero on main/);
+});
+
 test("a hero with a branch named nosedive still gets its dive branch, which is one segment", async () => {
 	const f = fixture("jump-nosedive-branch");
 	git(f.hero, "branch", "nosedive");

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import { readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
@@ -355,6 +355,56 @@ test("two turns after the hero's own work land once each, dropping only the turn
 	for (const commit of git(f.hero, "rev-list", `${base}..main`).split("\n")) assert.notEqual(git(f.hero, "diff-tree", "--no-commit-id", "--name-only", "-r", commit), "", `${commit} changes something`);
 	assert.equal(git(origin, "rev-parse", "refs/heads/main"), git(f.hero, "rev-parse", "main"));
 	assert.equal(git(f.hero, "branch", "--list", "nosedive-*"), "");
+});
+
+test("a dive commit that differs from a home commit only in whitespace is no copy: land replays it and refuses on the conflict (land-drops-turn-copies)", async () => {
+	const f = await setup("land-whitespace");
+	const origin = git(f.hero, "remote", "get-url", "origin");
+	const branch = git(f.hero, "symbolic-ref", "--short", "HEAD");
+	git(f.hero, "switch", "-q", "main");
+	writeFileSync(join(f.hero, "kb", "notes.md"), "a b\n");
+	git(f.hero, "add", "kb/notes.md");
+	git(f.hero, "commit", "-q", "-m", "notes on the home");
+	git(f.hero, "push", "-q", "origin", "main");
+	const home = git(f.hero, "rev-parse", "main");
+	git(f.hero, "switch", "-q", branch);
+	writeFileSync(join(f.hero, "kb", "notes.md"), "ab\n");
+	git(f.hero, "add", "kb/notes.md");
+	git(f.hero, "commit", "-q", "-m", "notes on the dive branch");
+	assert.match(git(f.hero, "rev-list", "--right-only", "--cherry-mark", "main...HEAD"), /^=/, "git patch-id ignores whitespace, so it calls the two the same");
+
+	await assert.rejects(land({}, f.plain), /the hero's work conflicts with main, so nothing was landed/);
+	assert.equal(git(origin, "rev-parse", "refs/heads/main"), home, "nothing was pushed");
+	assert.equal(git(f.hero, "symbolic-ref", "--short", "HEAD"), branch);
+	assert.equal(git(f.hero, "show", "HEAD:kb/notes.md"), "ab", "the dive's version is still there to resolve");
+});
+
+test("a rerun after a land failed past publishing lands each turn and the hero's own work once (land-drops-turn-copies)", async () => {
+	const f = await setup("land-rerun");
+	const origin = git(f.hero, "remote", "get-url", "origin");
+	const base = git(f.hero, "rev-parse", "main");
+	writeFileSync(join(f.hero, "kb", "notes.md"), "the hero's own work\n");
+	git(f.hero, "add", "kb/notes.md");
+	git(f.hero, "commit", "-q", "-m", "the hero's own work");
+	assert.equal(await f.run(["One.", "--label", "First"]), 0, f.err.join("\n"));
+	assert.equal(await f.run(["Two.", "--label", "Second"]), 0, f.err.join("\n"));
+	const legacy = `refs/nosedive/dives/${f.heroId}/main/${f.id}`;
+	git(f.hero, "push", "-q", "origin", `HEAD:${legacy}`);
+	const hook = join(origin, "hooks", "pre-receive");
+	writeFileSync(hook, `#!/bin/sh\nwhile read old new ref; do\n  if [ "$new" = "0000000000000000000000000000000000000000" ] && [ "$ref" = "${legacy}" ]; then\n    echo "injected deletion failure" >&2\n    exit 1\n  fi\ndone\nexit 0\n`, { mode: 0o755 });
+	await assert.rejects(land({}, f.plain), /injected deletion failure/);
+	rmSync(hook);
+
+	await land({}, f.plain);
+	assert.equal(git(f.hero, "symbolic-ref", "--short", "HEAD"), "main");
+	const doc = git(origin, "show", `refs/heads/main:kb/${f.id}.md`);
+	assert.equal(heading(doc, "First"), 1);
+	assert.equal(heading(doc, "Second"), 1);
+	assert.equal(heading(doc, "landed"), 1);
+	assert.equal(git(origin, "show", "refs/heads/main:kb/notes.md"), "the hero's own work");
+	assert.deepEqual(git(f.hero, "log", "--reverse", "--format=%s", `${base}..main`).split("\n").slice(0, 3), ["pass: turn", "pass: turn", "the hero's own work"]);
+	assert.equal(git(origin, "rev-parse", "refs/heads/main"), git(f.hero, "rev-parse", "main"));
+	assert.equal(git(origin, "for-each-ref", legacy), "", "the dive's ref is gone");
 });
 
 test("land pushes a turn that could not be, with its record", async () => {

@@ -13,7 +13,7 @@ import { i01a13c760de87562b4738946402010b8 as checkoutPath } from "nosedive-core
 import { i01a147171f057d019118aaa1f269f5fd as findKind } from "nosedive-core";
 import { i01a18e2a3b4b798d98068d4778a158e6 as docKind } from "nosedive-core";
 import { pinOf } from "nosedive-core";
-import { LEGACY_ID, Stale, carry, describeDive, dropRenderSentinels, diveBranch, diveBranches, diveLinks, emailOf, featIdOf, fetchAll, fetchHome, heroBranch, heroDoc, heroDocsNamed, homeOf, homeUpdate, homeTarget, isDive as isLegacyDive, isDiveRef, isOver, isWip, keepOrphans, keyOf, metaOf, openDives, parseDiveBranch, patchWarnings, planHome, readScopes, recordOn, replanning, repoDoc, resolveTarget, scopesWith, stateLinksOf, swapIgnored, tokenOf, trunkOf, type HomePlan, type Hung, type ScopeEntry, type State } from "./i01a1c72ba0a67a64836f167c23ffa097.ts";
+import { LEGACY_ID, Stale, carry, describeDive, dropRenderSentinels, diveBranch, diveBranches, diveLinks, emailOf, featIdOf, fetchAll, fetchHome, heroBranch, heroDoc, heroDocsNamed, homeOf, homeUpdate, homeTarget, isDive as isLegacyDive, heroRef, isOver, isWip, keepOrphans, newestDiveRefs, takenDiveRef, keyOf, metaOf, openDives, parseDiveBranch, patchWarnings, planHome, readScopes, recordOn, replanning, repoDoc, resolveTarget, scopesWith, stateLinksOf, swapIgnored, tokenOf, trunkOf, type HomePlan, type Hung, type ScopeEntry, type State } from "./i01a1c72ba0a67a64836f167c23ffa097.ts";
 import type { Doc, Hero } from "./i01a1c72ba0b57a0c80e3fdd641d001a8.ts";
 import { i01a204ebcf5f70688426370343467752 as refuseOwnScopes } from "./i01a204ebcf5f70688426370343467752.ts";
 import { i01a1c72ba0c37d27a058e908481307c3 as runGit } from "./i01a1c72ba0c37d27a058e908481307c3.ts";
@@ -250,7 +250,9 @@ async function jumpPlanned({ ctx, hero, me, target, home, token, mode, homePlan,
 			const work = shaOf(scope.dir, `refs/remotes/origin/${scope.branch}`);
 			tip = old ?? work ?? shaOf(scope.dir, `refs/remotes/origin/${repoTrunk}`)!;
 			// The dive's work may have been packed from another checkout, or rebased there.
-			const packed = newestRef(scope.dir, diveId);
+			const found = packedIn(hero, scope.dir, scope.name, diveId, isDive ? scope.ref : undefined);
+			if (found.warning && mode === "record") warnings.push(found.warning);
+			const packed = found.take;
 			if (packed && !isAncestor(scope.dir, packed, tip)) {
 				if (!isAncestor(scope.dir, tip, packed)) keep(tip);
 				tip = packed;
@@ -285,7 +287,9 @@ async function jumpPlanned({ ctx, hero, me, target, home, token, mode, homePlan,
 	}
 
 	const steps: Step[] = [];
-	const heroPacked = newestRef(hero.dir, diveId);
+	const heroFound = mode === "again" ? {} : packedIn(hero, hero.dir, "hero", diveId, isDive ? heroRef(hero, target) : undefined);
+	if (heroFound.warning && mode === "record") warnings.push(heroFound.warning);
+	const heroPacked = heroFound.take;
 	const heroLocal = `refs/heads/${branch}`;
 	let record: { tip: Sha } | undefined;
 	let upstreamNote = "";
@@ -299,8 +303,9 @@ async function jumpPlanned({ ctx, hero, me, target, home, token, mode, homePlan,
 		let base = up.tip;
 		let update: ReturnType<typeof homeUpdate> | undefined;
 		if (mode === "record") {
-			const refs = new Map<string, string | undefined>(plan.filter((scope) => scope.local).map((scope) => [scope.repoId, newestRef(scope.dir, diveId)]));
-			refs.set(hero.id!, heroPacked);
+			// The newest of each repo's refs, whichever jump took up: every ref of the dive there now counts as seen (unseen-ref-recovery).
+			const refs = new Map<string, string | undefined>(plan.filter((scope) => scope.local).map((scope) => [scope.repoId, newestDiveRefs(scope.dir, hero.id, diveId)[0]?.sha]));
+			refs.set(hero.id!, heroFound.newest);
 			const replayed = heroPacked ? runGit(hero.dir, "rev-list", "--count", heroPacked, "--not", `refs/heads/${home}`).text : "0";
 			if (replayed !== "0") lines.push(`- hero: ${replayed} commit${replayed === "1" ? "" : "s"} replayed`);
 			let rel: string;
@@ -399,12 +404,24 @@ function offFringe(hero: Hero, doc: Doc, ctx: Ctx): string | undefined {
 	return undefined;
 }
 
-/** The dive's newest ref in a repo, as last fetched. */
-function newestRef(dir: string, diveId: string): string | undefined {
-	const ref = runGit(dir, "for-each-ref", "--sort=-committerdate", "--format=%(objectname) %(refname)", "refs/nosedive")
-		.text.split("\n")
-		.find((line) => isDiveRef(line, diveId));
-	return ref?.split(" ")[0];
+/**
+ * The dive's packed work in a repo, as last fetched: `take`, what jump takes up, the ref holding the sha the dive's record
+ * names, else the newest (record-picks-the-ref); `newest`, the highest generation's sha, which jump records, so every ref of
+ * the dive there counts as seen by the next pack or land (unseen-ref-recovery); and a warning when a lower ref holds what the
+ * record names and the newest other work, as when an older version moved a ref in place under a newer version's later generation.
+ */
+function packedIn(hero: Hero, dir: string, name: string, diveId: string, recorded: string | undefined): { take?: Sha; newest?: Sha; warning?: string } {
+	const refs = newestDiveRefs(dir, hero.id, diveId);
+	const newest = refs[0];
+	const taken = takenDiveRef(refs, recorded);
+	if (!newest || !taken) return {};
+	const short = (sha: string) => sha.slice(0, 7);
+	// Only where a ref holds the recorded sha: a record no ref holds, as a legacy dive's pin, is no sign of a mixed team.
+	const warning =
+		taken.sha === recorded && newest.sha !== recorded
+			? `warning: ${name}: the dive's newest ref, ${newest.ref}, is at ${short(newest.sha)}, not at ${short(recorded)}, which its record names, so jump took up ${taken.ref} instead; an older version of this cape may have packed one of them (upgrade every teammate before anyone packs the dive again). Every ref is left on origin: compare them, as git -C ${dir} log --oneline ${short(taken.sha)}...${short(newest.sha)}, and take in by hand what is wanted. The record now names the newest, so the next pack goes past them all`
+			: undefined;
+	return { take: taken.sha, newest: newest.sha, ...(warning ? { warning } : {}) };
 }
 
 

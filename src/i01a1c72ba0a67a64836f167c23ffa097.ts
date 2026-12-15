@@ -436,9 +436,44 @@ export function dropRenderSentinels(scopes: { name: string; dir: string }[], say
 	}
 }
 
-/** Where a dive's work is kept on each repo's origin, whichever checkout of the hero packs it. */
-export function diveRef(hero: Hero, diveId: string): string {
-	return `refs/nosedive/${hero.id}/dives/${diveId}`;
+/**
+ * Where a dive's work is kept on each repo's origin, whichever checkout of the hero packs it: its first pack at
+ * `refs/nosedive/<hero id>/dives/<dive id>`, generation 0, and each later one at a fresh `<that>.<n>`, generation n. A ref
+ * already on origin is never moved or deleted, so a pack needs no right to force push or delete there (append-only-dive-refs).
+ */
+export function diveRef(hero: Hero, diveId: string, generation = 0): string {
+	return `refs/nosedive/${hero.id}/dives/${diveId}${generation > 0 ? `.${generation}` : ""}`;
+}
+
+const literal = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+/**
+ * A dive ref's generation, which orders the dive's packs: n for `refs/nosedive/<hero id>/dives/<dive id>.<n>`, 0 for the bare
+ * `refs/nosedive/<hero id>/dives/<dive id>`, -1 for the name from before hero-dive-refs,
+ * `refs/nosedive/dives/<hero id>/<hero branch>/<dive id>`; nothing for any other ref, another hero's included. With no hero
+ * id, a hero that has none, any hero's segment matches.
+ */
+export function diveRefGeneration(ref: string, heroId: string | undefined, diveId: string): number | undefined {
+	const hero = heroId === undefined ? "[^/]+" : literal(heroId);
+	const own = new RegExp(`^refs/nosedive/${hero}/dives/${literal(diveId)}(?:\\.([1-9][0-9]*))?$`).exec(ref);
+	if (own) return Number(own[1] ?? 0);
+	return new RegExp(`^refs/nosedive/dives/${hero}/.+/${literal(diveId)}$`).test(ref) ? -1 : undefined;
+}
+
+/**
+ * The generation a dive's record names in a repo: the newest of the dive's refs holding the sha its doc recorded at the last
+ * jump or pack. Every ref of the dive at that generation or older is one it has seen, superseded by that record; nothing when
+ * no ref holds the recorded sha or it holds only under a name from before hero-dive-refs.
+ */
+export function recordedGeneration(refs: { sha: string; generation: number }[], recorded: string | undefined): number | undefined {
+	if (recorded === undefined) return undefined;
+	const held = refs.filter((each) => each.sha === recorded && each.generation >= 0).map((each) => each.generation);
+	return held.length > 0 ? Math.max(...held) : undefined;
+}
+
+/** Whether a dive ref is superseded by the record: at or before the generation the record names. */
+export function superseded(generation: number, recorded: number | undefined): boolean {
+	return recorded !== undefined && generation <= recorded;
 }
 
 /** The subject of the commit pack makes of uncommitted work, which jump undoes. */
@@ -452,22 +487,47 @@ export function isWip(dive: Doc, subject: string): boolean {
 	return subject === `pack(${name}): work in progress` || /^(?:feat\([^)]*\): pack |pack: )work in progress on (.*)$/.exec(subject)?.[1] === name;
 }
 
-/** Whether a ref holds the dive's work, under its name now or before hero-dive-refs: a `dives` segment, the dive's id last. */
-export function isDiveRef(ref: string, diveId: string): boolean {
-	return ref.includes("/dives/") && ref.endsWith(`/${diveId}`);
+/** Whether a ref holds the dive's work, under any of its generations' names or the hero's name from before hero-dive-refs. */
+export function isDiveRef(ref: string, heroId: string | undefined, diveId: string): boolean {
+	return diveRefGeneration(ref, heroId, diveId) !== undefined;
 }
 
-/** Every ref of the dive on origin, under any name it was pushed to, newest first, as last fetched. */
-export function diveRefs(dir: string, diveId: string): { ref: string; sha: string }[] {
-	return runGit(dir, "ls-remote", "origin", "refs/nosedive/*")
-		.text.split("\n")
-		.filter(Boolean)
-		.map((line) => {
-			const [sha, ref] = line.split("\t") as [string, string];
-			return { ref, sha };
-		})
-		.filter(({ ref }) => isDiveRef(ref, diveId))
-		.sort((a, b) => Number(runGit(dir, "log", "-1", "--format=%ct", b.sha).text || 0) - Number(runGit(dir, "log", "-1", "--format=%ct", a.sha).text || 0));
+/** A ref of a dive with its sha and generation. */
+export type DiveRef = { ref: string; sha: string; generation: number };
+
+/** Orders a dive's refs newest first: the highest generation, then, within one, the newest commit as this repo has it. */
+function newestFirst(dir: string, refs: DiveRef[]): DiveRef[] {
+	const time = (sha: string) => Number(runGit(dir, "log", "-1", "--format=%ct", sha).text || 0);
+	return refs.sort((a, b) => b.generation - a.generation || time(b.sha) - time(a.sha));
+}
+
+/** Every ref of the dive on origin, under any name it was pushed to, newest first (see newestFirst), as origin has them now. */
+export function diveRefs(dir: string, heroId: string | undefined, diveId: string): DiveRef[] {
+	return newestFirst(
+		dir,
+		runGit(dir, "ls-remote", "origin", "refs/nosedive/*")
+			.text.split("\n")
+			.filter(Boolean)
+			.flatMap((line) => {
+				const [sha, ref] = line.split("\t") as [string, string];
+				const generation = diveRefGeneration(ref, heroId, diveId);
+				return generation === undefined ? [] : [{ ref, sha, generation }];
+			}),
+	);
+}
+
+/** The dive's refs among this repo's local refs, as last fetched, newest first (see newestFirst). */
+export function newestDiveRefs(dir: string, heroId: string | undefined, diveId: string): DiveRef[] {
+	return newestFirst(dir, localDiveRefs(dir, heroId, diveId));
+}
+
+/**
+ * Which of a dive's refs, newest first, jump takes the dive's work from: the newest holding the sha the dive's record names,
+ * so a ref an older version moved in place, under a lower generation, is not passed over for an older pack's higher one
+ * (record-picks-the-ref); else the newest. Nothing when the dive has none.
+ */
+export function takenDiveRef(refs: DiveRef[], recorded: string | undefined): DiveRef | undefined {
+	return (recorded === undefined ? undefined : refs.find(({ sha }) => sha === recorded)) ?? refs[0];
 }
 
 /** Where commits moved off are kept on this machine: outside `refs/nosedive`, which a fetch prunes to what origin holds. */
@@ -1074,19 +1134,19 @@ export function readOnlyRefusals(dive: Dive): string[] {
 		});
 }
 
-/** One repo a dive's work is put down from: a writable scope's checkout, or the hero. */
-export type Put = { key: string; name: string; dir: string; base: string; recorded: string | undefined; commits: string[]; sha?: string; head0?: string; tip?: string; dirty?: boolean };
+/** One repo a dive's work is put down from: a writable scope's checkout, or the hero; `ref` is the dive ref it keeps `kept` on, its work's tip or, with no work, the tip it was put down at. */
+export type Put = { key: string; name: string; dir: string; base: string; recorded: string | undefined; commits: string[]; sha?: string; head0?: string; tip?: string; dirty?: boolean; ref?: string; kept?: string };
 
-/** The dive's refs in a repo's local refs, deleted once it is put down. */
-export function localDiveRefs(dir: string, diveId: string): { ref: string; sha: string }[] {
+/** The dive's refs in a repo's local refs, a copy of origin's as last fetched. */
+export function localDiveRefs(dir: string, heroId: string | undefined, diveId: string): DiveRef[] {
 	return runGit(dir, "for-each-ref", "--format=%(refname)%09%(objectname)", "refs/nosedive")
 		.text.split("\n")
 		.filter(Boolean)
-		.map((line) => {
+		.flatMap((line) => {
 			const [ref, sha] = line.split("\t") as [string, string];
-			return { ref, sha };
-		})
-		.filter(({ ref }) => isDiveRef(ref, diveId));
+			const generation = diveRefGeneration(ref, heroId, diveId);
+			return generation === undefined ? [] : [{ ref, sha, generation }];
+		});
 }
 
 /** The heading of the section legacy-patches appends to a dive it migrated, as `withSection` heads one: an ISO timestamp, then `migrated`. */
@@ -1153,23 +1213,31 @@ export function movedLinks(doc: KbDoc, diveId: string, state: State): string | u
 	return `---\n${doc.yaml.toString({ lineWidth: 0 })}---\n${doc.body}`;
 }
 
-/** What a put-down hands its command's record: the repos put down, the ref each dive's work is kept on, and its name. */
-export type PutDown = { puts: Put[]; refs: Map<string, string | undefined>; own: string };
+/**
+ * What a put-down hands its command's record: the repos put down, each with the dive ref its work is kept on, the sha each
+ * holds, and, put down `sure`, each ref of the dive the record did not see that it went past, as `<repo>: <ref> at <sha>`,
+ * with a warning for each, for stderr once the put-down is done.
+ */
+export type PutDown = { puts: Put[]; refs: Map<string, string | undefined>; passed: string[]; warnings: string[] };
+
+/** How a put-down that a ref of the dive the record did not see refuses is got past, which deletes no ref (unseen-ref-recovery). */
+export const UNSEEN_RECOVERY = "each is left on origin whatever is done, and none need be deleted: take its work into the dive's branch by hand, or pack the dive --sure, which puts it down past them, a newer generation, so its record sees them, and jump it again";
 
 /**
  * Puts a dive down, for pack and bail, as one plan: uncommitted work held in a commit off to the side, the home replayed,
- * the record built, every conflict found; then each scope and, last, the hero push each ref under its own lease: work first,
- * deleted refs next and the record last, with local refs after them. The checkouts are left detached at their base and the hero on its
- * home, the dive branches gone, only once every push is done.
+ * the record built, every conflict found; then each scope and, last, the hero push under its own lease: work first, to a
+ * dive ref origin does not have yet, and the record last, with local refs after them. No ref on origin is moved or deleted
+ * (append-only-dive-refs). The checkouts are left detached at their base and the hero on its home, the dive branches gone,
+ * only once every push is done. `sure`, a ref of the dive the record did not see is gone past, not refused: it stays on
+ * origin, older than the generation written now (unseen-ref-recovery).
  */
-export function putDown(dive: Dive, version: string, command: string, record: (done: PutDown) => Change): Promise<PutDown> {
-	return replanning(() => putDownOnce(dive, version, command, record));
+export function putDown(dive: Dive, version: string, command: string, record: (done: PutDown) => Change, options: { sure?: boolean } = {}): Promise<PutDown> {
+	return replanning(() => putDownOnce(dive, version, command, record, options.sure === true));
 }
 
-function putDownOnce(dive: Dive, version: string, command: string, record: (done: PutDown) => Change): PutDown {
+function putDownOnce(dive: Dive, version: string, command: string, record: (done: PutDown) => Change, sure: boolean): PutDown {
 	const { hero, home } = dive;
 	const id = String(dive.doc.fm.id);
-	const own = diveRef(hero, id);
 	const up = homeTarget(hero, home);
 	// Fetched so every dive ref's commit is here: diveRefs orders them by commit time.
 	const upstream = fetchHome(hero, up);
@@ -1183,11 +1251,11 @@ function putDownOnce(dive: Dive, version: string, command: string, record: (done
 		{ key: hero.id!, name: "hero", dir: hero.dir, base: `refs/heads/${home}`, recorded: heroRef(hero, dive.doc), commits: [] },
 	];
 
-	// Before a sha goes to the dive's own ref, this checkout writes down, locally, that it is about to: a retry that finds the
+	// Before a sha goes to a dive ref, this checkout writes down, locally, that it is about to: a retry that finds the
 	// ref there knows it was this command's, which ancestry of HEAD can never say.
 	const pushedRef = (_dir: string, sha: string) => `refs/nosedive-pushed/${hero.id}/${id}/${sha}`;
 	// What this command would hold is worked out first. The same state on the same parent is the same commit, so a retry
-	// recognises its own earlier publish by sha, and anything else on the dive's own ref is refused.
+	// recognises its own earlier publish by sha, and anything else the dive's record did not see is refused.
 	for (const put of puts) {
 		put.head0 = must(put.dir, "rev-parse", "HEAD");
 		put.dirty = !!runGit(put.dir, "status", "--porcelain").text;
@@ -1197,21 +1265,44 @@ function putDownOnce(dive: Dive, version: string, command: string, record: (done
 	}
 	// Every lease is checked before anything is committed or pushed, against what the dive doc recorded at its last jump
 	// or pack: local refs are no record, since any fetch into a repo's shared cache moves them. Each ref must hold the
-	// recorded commit or older work of the dive; the dive's own ref may also hold a commit this checkout has, its own
+	// recorded commit or older work of the dive, or work the dive's branch now holds, or be of the recorded generation or an
+	// older one, which the record superseded; a ref of the dive's own names may also hold a commit this checkout has, its own
 	// earlier publish, so a retry goes on.
-	const observed = new Map(puts.map((put) => [put.key, diveRefs(put.dir, id)]));
+	const observed = new Map(puts.map((put) => [put.key, diveRefs(put.dir, hero.id, id)]));
 	const within = (dir: string, sha: string, tip: string | undefined) => tip !== undefined && runGit(dir, "merge-base", "--is-ancestor", sha, tip).ok;
-	const moved = puts.flatMap((put) => {
+	const ours = (put: Put, sha: string) => sha === put.tip || sha === put.head0 || runGit(put.dir, "rev-parse", "--verify", "-q", pushedRef(put.dir, sha)).ok;
+	const unseen = puts.flatMap((put): { put: Put; ref?: string; sha?: string; refused: string; passed: string }[] => {
 		const current = observed.get(put.key)!;
-		if (current.length === 0 && put.recorded !== undefined && put.sha) return [`${put.name}: the dive's ref is gone, which this dive did not see`];
-		return current.flatMap(({ ref, sha }) => {
-			if (within(put.dir, sha, put.recorded) || (ref === own && (sha === put.tip || sha === put.head0 || runGit(put.dir, "rev-parse", "--verify", "-q", pushedRef(put.dir, sha)).ok))) return [];
-			return [`${put.name}: ${ref} is at ${sha.slice(0, 7)}, which this dive did not see`];
+		if (current.length === 0 && put.recorded !== undefined && put.sha) return [{ put, refused: `${put.name}: the dive's ref is gone, which this dive did not see`, passed: `${put.name}: the ref its record named is gone` }];
+		const recorded = recordedGeneration(current, put.recorded);
+		return current.flatMap(({ ref, sha, generation }) => {
+			// Work the dive's branch holds is seen, as one taken in by hand: a merge of the ref into the branch.
+			if (within(put.dir, sha, put.recorded) || within(put.dir, sha, put.tip) || superseded(generation, recorded) || (generation >= 0 && ours(put, sha))) return [];
+			return [{ put, ref, sha, refused: `${put.name}: ${ref} is at ${sha.slice(0, 7)}, which this dive did not see`, passed: `${put.name}: ${ref} at ${sha.slice(0, 7)}, which the dive had not seen, left on origin` }];
 		});
 	});
-	if (moved.length > 0) throw new Error(`the dive's refs moved under it, so nothing was put down:\n  ${moved.join("\n  ")}`);
+	// Bail goes on the same way, once the dive is put down past them and jumped again.
+	if (unseen.length > 0 && !sure) throw new Error(`the dive's refs moved under it, so nothing was put down:\n  ${unseen.map(({ refused }) => refused).join("\n  ")}\n${UNSEEN_RECOVERY}${command === "bail" ? ", then bail it" : ""}`);
+	const passed = unseen.map((each) => each.passed);
+	// Each repo's work goes to the dive's newest ref when that holds it already, a retry's own earlier publish, else to the
+	// next generation's, which origin does not have: never a move of a ref origin has, which would need a force push.
+	// With no work, a repo where the dive has refs gets its tip on the next one all the same, so no later jump takes the
+	// older work back up: the ref that once was deleted is superseded instead.
+	for (const put of puts) {
+		const newest = observed.get(put.key)![0];
+		const kept = put.sha ?? (newest ? put.tip : undefined);
+		if (!kept) continue;
+		put.kept = kept;
+		put.ref = newest && newest.generation >= 0 && newest.sha === kept ? newest.ref : diveRef(hero, id, newest ? Math.max(newest.generation + 1, 0) : 0);
+	}
 
-	const done: PutDown = { puts, refs: new Map(puts.map((put) => [put.key, put.sha])), own };
+	// Each ref gone past is said aloud, as jump's warning is, with a way to compare it to the work put down.
+	const warnings = unseen.map((each) =>
+		each.ref !== undefined && each.sha !== undefined
+			? `warning: ${each.put.name}: pack --sure went past ${each.ref}, at ${each.sha.slice(0, 7)}, which the dive had not seen; it is left on origin: compare it, as git -C ${each.put.dir} log --oneline ${each.sha.slice(0, 7)}...${(each.put.kept ?? each.put.tip!).slice(0, 7)}, and take in by hand what is wanted`
+			: `warning: ${each.put.name}: pack --sure went past the dive's ref its record named, which is gone from origin`,
+	);
+	const done: PutDown = { puts, refs: new Map(puts.map((put) => [put.key, put.sha])), passed, warnings };
 	const made = recordOn(hero, homePlan.tip, keyOf(hero, dive.doc), record(done), version);
 	const ignored = new Map(writable.map((scope) => [scope.repoId, seeIgnored(hero, scope.dir)]));
 
@@ -1222,15 +1313,12 @@ function putDownOnce(dive: Dive, version: string, command: string, record: (done
 		const isHero = put.key === hero.id;
 		const seen = observed.get(put.key)!;
 		const updates: RemoteUpdate[] = [];
-		if (put.sha) {
-			const there = seen.find(({ ref }) => ref === own);
-			if (there?.sha !== put.sha) updates.push({ ref: own, old: there?.sha ?? null, new: put.sha, fastForward: false, publishes: diveWork(put.dir, put.sha, there?.sha ?? null) });
-		}
-		for (const { ref, sha } of put.sha ? seen.filter((each) => each.ref !== own) : seen) updates.push({ ref, old: sha, new: null, fastForward: false });
+		// Only ever a ref origin does not have: created, never moved or deleted, so no force push and no deletion right is needed.
+		if (put.kept && put.ref && !seen.some(({ ref }) => ref === put.ref)) updates.push({ ref: put.ref, old: null, new: put.kept, fastForward: true, publishes: diveWork(put.dir, put.kept, null) });
 		if (isHero) updates.push(homeUpdate(homePlan, made.tip, [made.tip]));
-		const held = localDiveRefs(put.dir, id);
-		const moves: LocalMove[] = held.map(({ ref, sha }) => ({ ref, old: sha, new: put.sha && ref === own ? put.sha : null }));
-		if (put.sha && !held.some(({ ref }) => ref === own)) moves.push({ ref: own, old: null, new: put.sha });
+		// The local copy follows origin: the ref written, every other ref of the dive left as origin keeps it.
+		const held = put.ref ? localDiveRefs(put.dir, hero.id, id).find(({ ref }) => ref === put.ref) : undefined;
+		const moves: LocalMove[] = put.kept && put.ref && held?.sha !== put.kept ? [{ ref: put.ref, old: held?.sha ?? null, new: put.kept }] : [];
 		if (put.dirty) moves.push({ ref: branch, old: put.head0!, new: put.tip! });
 		if (isHero) moves.push({ ref: `refs/heads/${home}`, old: homePlan.old, new: made.tip });
 		// The index catches up with the held work, the tree untouched, so the files can then follow.

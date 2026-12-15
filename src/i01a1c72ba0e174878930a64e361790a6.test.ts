@@ -388,11 +388,11 @@ test("a rerun after a land failed past publishing lands each turn and the hero's
 	git(f.hero, "commit", "-q", "-m", "the hero's own work");
 	assert.equal(await f.run(["One.", "--label", "First"]), 0, f.err.join("\n"));
 	assert.equal(await f.run(["Two.", "--label", "Second"]), 0, f.err.join("\n"));
-	const legacy = `refs/nosedive/dives/${f.heroId}/main/${f.id}`;
-	git(f.hero, "push", "-q", "origin", `HEAD:${legacy}`);
-	const hook = join(origin, "hooks", "pre-receive");
-	writeFileSync(hook, `#!/bin/sh\nwhile read old new ref; do\n  if [ "$new" = "0000000000000000000000000000000000000000" ] && [ "$ref" = "${legacy}" ]; then\n    echo "injected deletion failure" >&2\n    exit 1\n  fi\ndone\nexit 0\n`, { mode: 0o755 });
-	await assert.rejects(land({}, f.plain), /injected deletion failure/);
+	// The land's record is published, then moving the home onto it fails here, as a crash between the two would leave it.
+	const hook = join(git(f.hero, "rev-parse", "--path-format=absolute", "--git-common-dir"), "hooks", "reference-transaction");
+	writeFileSync(hook, `#!/bin/sh\n[ "$1" = prepared ] || exit 0\nif grep -q " refs/heads/main$"; then\n  echo "injected home move failure" >&2\n  exit 1\nfi\nexit 0\n`, { mode: 0o755 });
+	await assert.rejects(land({}, f.plain), /injected home move failure|refs were not moved/);
+	assert.match(git(origin, "log", "-1", "--format=%s", "refs/heads/main"), /^land\(/, "the record was published");
 	rmSync(hook);
 
 	await land({}, f.plain);
@@ -404,7 +404,6 @@ test("a rerun after a land failed past publishing lands each turn and the hero's
 	assert.equal(git(origin, "show", "refs/heads/main:kb/notes.md"), "the hero's own work");
 	assert.deepEqual(git(f.hero, "log", "--reverse", "--format=%s", `${base}..main`).split("\n").slice(0, 3), ["pass: turn", "pass: turn", "the hero's own work"]);
 	assert.equal(git(origin, "rev-parse", "refs/heads/main"), git(f.hero, "rev-parse", "main"));
-	assert.equal(git(origin, "for-each-ref", legacy), "", "the dive's ref is gone");
 });
 
 test("land pushes a turn that could not be, with its record", async () => {

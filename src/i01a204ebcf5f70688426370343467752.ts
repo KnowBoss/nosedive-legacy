@@ -82,7 +82,7 @@ export function ownScopes(hero: Hero, doc: Doc): string[] {
 		const found = compareOrigins(hero.dir, existsSync(dir) ? dir : undefined, declared);
 		if (!found.own) return [];
 		const shown = (urls?: string[]) => (urls ? urls.join(", ") : "unreadable");
-		const refs = new Map([hero.dir, dir].filter((where) => existsSync(where)).flatMap((where) => diveRefs(where, String(doc.fm.id))).map((tip) => [`${tip.ref} ${tip.sha}`, tip] as const));
+		const refs = new Map([hero.dir, dir].filter((where) => existsSync(where)).flatMap((where) => diveRefs(where, hero.id, String(doc.fm.id))).map((tip) => [`${tip.ref} ${tip.sha}`, tip] as const));
 		const held = [...refs.values()].map(({ ref, sha }) => `\n    ${ref} is at ${sha}: compare it with ${entry.branch} by hand, then bail the dive, which leaves it as it is`);
 		return [`${name} works ${entry.branch} on origin ${shown(found.scope)}, which is the hero's own (${shown(found.hero)}) or cannot be shown different, so its work could reach the hero's main as the hero's: give ${name} its own repo, or drop its work branch${held.join("")}`];
 	});

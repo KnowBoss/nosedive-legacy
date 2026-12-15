@@ -26,6 +26,18 @@ exit 0
 	return hook;
 }
 
+/**
+ * Fails every local move of the hero's home branch, as a crash between publishing a land's record and moving the home onto it
+ * would leave things: the record is on origin, the dive still on deck here. Returns the hook, to remove.
+ */
+function failHomeMove(hero: string, home = "main"): string {
+	const hook = join(git(hero, "rev-parse", "--path-format=absolute", "--git-common-dir"), "hooks", "reference-transaction");
+	writeFileSync(hook, `#!/bin/sh\n[ "$1" = prepared ] || exit 0\nif grep -q " refs/heads/${home}$"; then\n  echo "injected home move failure" >&2\n  exit 1\nfi\nexit 0\n`, { mode: 0o755 });
+	return hook;
+}
+
+const HOME_MOVE_FAILED = /injected home move failure|refs were not moved/;
+
 test("keeps the work on the dive's ref, uncommitted changes and all, packs ignored files for the feat, leaves the checkout at its base, and the next jump brings it all back", async () => {
 	const f = fixture("pack");
 	await jump({ ref: f.featId }, f.ctx);
@@ -137,8 +149,8 @@ test("refuses when the dive's ref moved since it was jumped, pushing nothing", a
 	const other = join(f.hero, "..", "other");
 	git(f.hero, "clone", "-q", f.remote, other);
 	git(other, "-c", "user.name=O", "-c", "user.email=o@example.com", "commit", "-q", "--allow-empty", "-m", "theirs");
-	git(other, "push", "-q", "origin", `HEAD:refs/nosedive/dives/elsewhere/main/${id}`);
-	await assert.rejects(pack({}, f.ctx), new RegExp(`the dive's refs moved under it, so nothing was put down:\\n {2}data: refs/nosedive/dives/elsewhere/main/${id} is at \\w{7}, which this dive did not see`));
+	git(other, "push", "-q", "origin", `HEAD:refs/nosedive/dives/${f.heroId}/elsewhere/${id}`);
+	await assert.rejects(pack({}, f.ctx), new RegExp(`the dive's refs moved under it, so nothing was put down:\\n {2}data: refs/nosedive/dives/${f.heroId}/elsewhere/${id} is at \\w{7}, which this dive did not see`));
 	assert.equal(f.remoteRef(`refs/nosedive/${f.heroId}/dives/${id}`), "", "nothing pushed");
 	assert.equal(f.onDeck(), id, "still held");
 });
@@ -151,7 +163,7 @@ test("refuses a ref pushed since jump even once a fetch into the shared cache ha
 	const other = join(f.hero, "..", "other");
 	git(f.hero, "clone", "-q", f.remote, other);
 	git(other, "-c", "user.name=O", "-c", "user.email=o@example.com", "commit", "-q", "--allow-empty", "-m", "theirs");
-	const theirs = `refs/nosedive/dives/elsewhere/main/${id}`;
+	const theirs = `refs/nosedive/dives/${f.heroId}/elsewhere/${id}`;
 	git(other, "push", "-q", "origin", `HEAD:${theirs}`);
 	// As core's hydrate does to the cache whenever any checkout of the repo is hydrated or docked.
 	git(f.checkout, "fetch", "-q", "--prune", "origin", "+refs/nosedive/*:refs/nosedive/*");
@@ -160,7 +172,7 @@ test("refuses a ref pushed since jump even once a fetch into the shared cache ha
 	assert.equal(f.onDeck(), id, "still held");
 });
 
-test("a dive packed from one checkout of the hero is jumped from another with its work, and keeps one ref", async () => {
+test("a dive packed from one checkout of the hero is jumped from another with its work, and its next pack goes to the next ref", async () => {
 	const f = fixture("pack-shared");
 	// A clone, not a worktree: it shares no refs, so jump finds the dive through what it fetches.
 	const other = join(f.hero, "..", "other-clone");
@@ -181,10 +193,10 @@ test("a dive packed from one checkout of the hero is jumped from another with it
 	assert.equal(git(f.checkout, "rev-parse", "HEAD"), committed, "the other checkout's work is here");
 	const mine = f.commit("more.md", "mine\n");
 	await pack({}, f.ctx);
-	assert.equal(git(f.remote, "for-each-ref", "--format=%(refname) %(objectname)", "refs/nosedive"), `${ref} ${mine}`, "one ref, whichever checkout packed it");
+	assert.equal(git(f.remote, "for-each-ref", "--format=%(refname) %(objectname)", "refs/nosedive"), `${ref} ${committed}\n${ref}.1 ${mine}`, "the dive's refs, whichever checkout packed it, the earlier left as it was");
 });
 
-test("a dive's ref under the name before hero-dive-refs is jumped, and its next pack replaces it", async () => {
+test("a dive's ref under the name before hero-dive-refs is jumped, and its next pack writes the dive's own beside it", async () => {
 	const f = fixture("pack-old-ref");
 	await jump({ ref: f.featId }, f.ctx);
 	const id = f.onDeck();
@@ -199,7 +211,7 @@ test("a dive's ref under the name before hero-dive-refs is jumped, and its next 
 	assert.equal(git(f.checkout, "rev-parse", "HEAD"), committed);
 	const mine = f.commit("more.md", "more\n");
 	await pack({}, f.ctx);
-	assert.equal(git(f.remote, "for-each-ref", "--format=%(refname) %(objectname)", "refs/nosedive"), `${ref} ${mine}`);
+	assert.deepEqual(git(f.remote, "for-each-ref", "--format=%(refname) %(objectname)", "refs/nosedive").split("\n").sort(), [`${old} ${committed}`, `${ref} ${mine}`].sort());
 });
 
 /** A linked worktree of the hero, on a new branch cut from main, holding a dive on the feat with an ignored file in its checkout of data. */
@@ -362,50 +374,23 @@ test("publishes without atomic-push support at the origin", async () => {
 	assert.throws(() => f.onDeck());
 });
 
-test("a stale per-ref lease stops cleanup after publication and keeps local work", async () => {
-	const f = fixture("pack-stale-lease");
-	await jump({ ref: f.featId }, f.ctx);
-	const id = f.onDeck();
-	const oldTip = f.commit("idea.md", "an idea\n");
-	await pack({}, f.ctx);
-	const own = `refs/nosedive/${f.heroId}/dives/${id}`;
-	const legacy = `refs/nosedive/dives/${f.heroId}/main/${id}`;
-	git(f.remote, "update-ref", legacy, oldTip);
-	await jump({ ref: id }, f.ctx);
-	const target = f.commit("more.md", "more work\n");
-	// Another checkout moves the legacy ref to a commit of its own while the push is on its way.
-	const remote = f.remote.replace(/\\/g, "/");
-	const hook = join(git(f.checkout, "rev-parse", "--path-format=absolute", "--git-common-dir"), "hooks", "pre-push");
-	writeFileSync(hook, `#!/bin/sh\nunset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE\nG="git --git-dir=${remote}"\n$G update-ref "${legacy}" $(echo moved | $G -c user.name=Other -c user.email=other@example.com commit-tree $($G rev-parse refs/heads/main^{tree}))\nexit 0\n`, { mode: 0o755 });
+/** Makes the hero's origin refuse its home's push while a guard file exists, so a put-down publishes its work and not its record. */
+function refuseHome(heroRemote: string, home = "main"): { open(): void } {
+	const guard = join(tempDir("refuse-home"), "shut").replace(/\\/g, "/");
+	writeFileSync(guard, "");
+	writeFileSync(join(heroRemote, "hooks", "pre-receive"), `#!/bin/sh\nwhile read old new ref; do\n  if [ "$ref" = "refs/heads/${home}" ] && [ -e "${guard}" ]; then\n    echo "injected home refusal" >&2\n    exit 1\n  fi\ndone\nexit 0\n`, { mode: 0o755 });
+	return { open: () => unlinkSync(guard) };
+}
 
-	await assert.rejects(pack({}, f.ctx), (error: unknown) => {
-		assert.match(String(error), new RegExp(legacy.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
-		return true;
-	});
-	assert.equal(f.remoteRef(own), target, "work published first is a safe prefix when a later deletion is stale");
-	assert.notEqual(f.remoteRef(legacy), "", "the concurrent update was not deleted");
-	assert.equal(f.onDeck(), id, "the dive branch remains active");
-	assert.equal(git(f.checkout, "rev-parse", "HEAD"), target, "scope work remains on its local branch");
-	unlinkSync(hook);
-	await assert.rejects(pack({}, f.ctx), new RegExp(legacy.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
-	assert.equal(f.onDeck(), id);
-});
-
-test("retries after partial cleanup across a scope and the hero", async () => {
+test("a pack whose record was refused after its work was published retries across a scope and the hero, writing nothing twice", async () => {
 	const f = fixture("pack-partial-retry");
 	await jump({ ref: f.featId }, f.ctx);
 	const id = f.onDeck();
 	const first = f.commit("first.md", "first work\n");
 	await pack({}, f.ctx);
 	const dataOwn = `refs/nosedive/${f.heroId}/dives/${id}`;
-	const dataA = `refs/nosedive/dives/${f.heroId}/a/${id}`;
-	const dataZ = `refs/nosedive/dives/${f.heroId}/z/${id}`;
-	const heroLegacy = `refs/nosedive/dives/${f.heroId}/main/${id}`;
-	git(f.remote, "update-ref", dataA, first);
-	git(f.remote, "update-ref", dataZ, first);
-	const heroRemote = git(f.hero, "remote", "get-url", "origin");
-	const heroOriginal = git(f.hero, "rev-parse", "HEAD");
-	git(heroRemote, "update-ref", heroLegacy, heroOriginal);
+	const dataLegacy = `refs/nosedive/dives/${f.heroId}/a/${id}`;
+	git(f.remote, "update-ref", dataLegacy, first);
 
 	await jump({ ref: id }, f.ctx);
 	const dataTarget = f.commit("second.md", "second work\n");
@@ -413,33 +398,31 @@ test("retries after partial cleanup across a scope and the hero", async () => {
 	git(f.hero, "add", "-A");
 	git(f.hero, "commit", "-q", "-m", "hero work");
 	const heroTarget = git(f.hero, "rev-parse", "HEAD");
-	const hook = rejectDelete(heroRemote, heroLegacy);
+	const home = refuseHome(f.heroRemote);
 
-	await assert.rejects(pack({}, f.ctx), new RegExp(heroLegacy.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
-
-	assert.equal(f.remoteRef(dataOwn), dataTarget);
-	assert.equal(f.remoteRef(dataA), "", "scope cleanup completed before the hero failure");
-	assert.equal(f.remoteRef(dataZ), "");
-	assert.equal(git(heroRemote, "rev-parse", heroLegacy), heroOriginal, "the failed deletion remains");
-	assert.equal(git(heroRemote, "rev-parse", `refs/nosedive/${f.heroId}/dives/${id}`), heroTarget, "hero work published before the failed deletion, while the record stayed last");
+	await assert.rejects(pack({}, f.ctx), /injected home refusal/);
+	assert.equal(f.remoteRef(`${dataOwn}.1`), dataTarget, "the scope's work was published to the next ref");
+	assert.equal(git(f.heroRemote, "rev-parse", dataOwn), heroTarget, "the hero's work was published before its refused record");
 	assert.equal(git(f.hero, "rev-parse", "HEAD"), heroTarget, "hero work remains recoverable");
 	assert.equal(git(f.checkout, "rev-parse", "HEAD"), dataTarget, "scope work remains recoverable");
 	assert.equal(f.onDeck(), id);
 
-	unlinkSync(hook);
-	// Work added between the failed pack and its retry: the dive's own ref holds the earlier publish, which HEAD contains.
+	home.open();
+	// Work added between the failed pack and its retry: its next ref holds the earlier publish, which HEAD contains.
 	const dataRetried = f.commit("third.md", "third work\n");
 	await pack({}, f.ctx);
-	assert.equal(git(f.remote, "for-each-ref", "--format=%(refname) %(objectname)", "refs/nosedive"), `${dataOwn} ${dataRetried}`);
-	assert.equal(git(heroRemote, "for-each-ref", "--format=%(refname) %(objectname)", "refs/nosedive"), `${dataOwn} ${heroTarget}`);
+	assert.deepEqual(git(f.remote, "for-each-ref", "--format=%(refname) %(objectname)", "refs/nosedive").split("\n").sort(), [`${dataLegacy} ${first}`, `${dataOwn} ${first}`, `${dataOwn}.1 ${dataTarget}`, `${dataOwn}.2 ${dataRetried}`].sort());
+	assert.equal(git(f.heroRemote, "for-each-ref", "--format=%(refname) %(objectname)", "refs/nosedive"), `${dataOwn} ${heroTarget}`, "the hero's earlier publish is its own, so nothing new");
+	assert.match(f.doc(id), new RegExp(`ref: ${dataRetried}\\n`));
 });
 
-test("deletes all refs under lease when there is no work, including legacy names", async () => {
+test("leaves every ref, legacy names included, when there is no work, and the next jump starts from the work branch", async () => {
 	const f = fixture("pack-no-work");
 	await jump({ ref: f.featId }, f.ctx);
 	const id = f.onDeck();
 	const committed = f.commit("idea.md", "an idea\n");
 	await pack({}, f.ctx);
+	const own = `refs/nosedive/${f.heroId}/dives/${id}`;
 	const legacy = `refs/nosedive/dives/${f.heroId}/main/${id}`;
 	git(f.checkout, "push", "-q", "origin", `${committed}:refs/heads/work/ideas`);
 	git(f.remote, "update-ref", legacy, committed);
@@ -447,8 +430,9 @@ test("deletes all refs under lease when there is no work, including legacy names
 	await jump({ ref: id }, f.ctx);
 	await pack({}, f.ctx);
 
-	assert.equal(git(f.remote, "for-each-ref", "--format=%(refname)", "refs/nosedive"), "");
+	assert.deepEqual(git(f.remote, "for-each-ref", "--format=%(refname) %(objectname)", "refs/nosedive").split("\n").sort(), [`${legacy} ${committed}`, `${own} ${committed}`].sort(), "the newest holds what was put down already, so nothing is written");
 	assert.ok(f.out.some((line) => line.includes("- data: no work")));
+	assert.doesNotMatch(f.doc(id), new RegExp(`ref: ${committed}`), "the dive records no work");
 });
 
 // Fix round 2: recovery from the partial prefixes a per-ref publish may leave, at the command level.
@@ -461,99 +445,56 @@ function strayCommit(remote: string): string {
 	return spawnSync("git", ["--git-dir", remote, "commit-tree", tree, "-p", parent, "-m", "newer work"], { encoding: "utf8", env }).stdout.trim();
 }
 
-test("land finishes after a later deletion failed, once the scope's stamped tip is already published", async () => {
+test("land deletes no dive ref, so an origin hook refusing their deletion never stops it (append-only-dive-refs)", async () => {
 	const f = fixture("land-resume");
 	await jump({ ref: f.featId }, f.ctx);
 	const id = f.onDeck();
 	const tip = f.commit("idea.md", "an idea\n");
 	const legacy = `refs/nosedive/dives/${f.heroId}/main/${id}`;
 	git(f.checkout, "push", "-q", "origin", `${tip}:${legacy}`);
-	const hook = rejectDelete(f.remote, legacy);
-	await assert.rejects(land({}, f.ctx), /injected deletion failure/);
-	const published = f.remoteRef("refs/heads/work/ideas");
-	assert.notEqual(published, "", "the stamped work was published first");
-	assert.equal(f.onDeck(), id, "the dive is still on deck");
-	unlinkSync(hook);
+	rejectDelete(f.remote, legacy);
 	await land({}, f.ctx);
-	assert.equal(f.remoteRef("refs/heads/work/ideas"), published, "nothing was published twice or over");
-	assert.equal(f.remoteRef(legacy), "", "the dive's ref is gone");
+	assert.notEqual(f.remoteRef("refs/heads/work/ideas"), "", "the stamped work was published");
+	assert.equal(f.remoteRef(legacy), tip, "the dive's ref is left");
 	assert.throws(() => f.onDeck(), "the dive is over");
 });
 
-test("pack resumes after its dirty snapshot was published and a later deletion failed, recognising its own sha", async () => {
-	const f = fixture("pack-resume-dirty");
-	await jump({ ref: f.featId }, f.ctx);
-	const id = f.onDeck();
-	const oldTip = f.commit("idea.md", "an idea\n");
-	await pack({}, f.ctx);
-	const legacy = `refs/nosedive/dives/${f.heroId}/main/${id}`;
-	git(f.remote, "update-ref", legacy, oldTip);
-	await jump({ ref: id }, f.ctx);
-	writeFileSync(join(f.checkout, "draft.md"), "unsaved work\n");
-	const hook = rejectDelete(f.remote, legacy);
-	await assert.rejects(pack({}, f.ctx), /injected deletion failure/);
-	const own = `refs/nosedive/${f.heroId}/dives/${id}`;
-	const wip = f.remoteRef(own);
-	assert.notEqual(wip, oldTip, "the snapshot was published");
-	unlinkSync(hook);
-	await pack({}, f.ctx);
-	assert.equal(f.remoteRef(own), wip, "the retry recognised the snapshot as its own and published nothing new");
-	assert.equal(f.remoteRef(legacy), "");
-	assert.equal(git(f.remote, "show", `${wip}:draft.md`), "unsaved work");
-});
+for (const command of ["pack", "bail"] as const) {
+	test(`${command} resumes after its dirty snapshot was published and its record was refused, recognising its own sha`, async () => {
+		const f = fixture(`${command}-resume-dirty`);
+		await jump({ ref: f.featId }, f.ctx);
+		const id = f.onDeck();
+		const oldTip = f.commit("idea.md", "an idea\n");
+		await pack({}, f.ctx);
+		await jump({ ref: id }, f.ctx);
+		writeFileSync(join(f.checkout, "draft.md"), "unsaved work\n");
+		const home = refuseHome(f.heroRemote);
+		const run = () => (command === "pack" ? pack({}, f.ctx) : bail({ reason: "superseded" }, f.ctx));
+		await assert.rejects(run(), /injected home refusal/);
+		const own = `refs/nosedive/${f.heroId}/dives/${id}`;
+		const wip = f.remoteRef(`${own}.1`);
+		assert.notEqual(wip, "", "the snapshot was published to the next ref");
+		assert.equal(f.remoteRef(own), oldTip, "the earlier pack's ref is left");
+		home.open();
+		await run();
+		assert.equal(f.remoteRef(`${own}.1`), wip, "the retry recognised the snapshot as its own");
+		assert.equal(f.remoteRef(`${own}.2`), "", "and published nothing new");
+		assert.equal(git(f.remote, "show", `${wip}:draft.md`), "unsaved work");
+		if (command === "bail") assert.match(f.doc(id), /## .* bailed\n/);
+	});
+}
 
-test("bail resumes after its dirty snapshot was published and a later deletion failed", async () => {
-	const f = fixture("bail-resume-dirty");
-	await jump({ ref: f.featId }, f.ctx);
-	const id = f.onDeck();
-	const oldTip = f.commit("idea.md", "an idea\n");
-	await pack({}, f.ctx);
-	const legacy = `refs/nosedive/dives/${f.heroId}/main/${id}`;
-	git(f.remote, "update-ref", legacy, oldTip);
-	await jump({ ref: id }, f.ctx);
-	writeFileSync(join(f.checkout, "draft.md"), "unsaved work\n");
-	const hook = rejectDelete(f.remote, legacy);
-	await assert.rejects(bail({ reason: "superseded" }, f.ctx), /injected deletion failure/);
-	const own = `refs/nosedive/${f.heroId}/dives/${id}`;
-	const wip = f.remoteRef(own);
-	assert.notEqual(wip, oldTip, "the dirty snapshot was published before the refused deletion");
-	unlinkSync(hook);
-	await bail({ reason: "superseded" }, f.ctx);
-	assert.equal(f.remoteRef(own), wip, "the retry recognised its published snapshot");
-	assert.equal(f.remoteRef(legacy), "");
-	assert.match(f.doc(id), /## .* bailed\n/);
-});
-
-test("pack resumes a no-work all-deletions plan after an earlier deletion succeeded", async () => {
-	const f = fixture("pack-resume-deletions");
-	await jump({ ref: f.featId }, f.ctx);
-	const id = f.onDeck();
-	const committed = f.commit("idea.md", "an idea\n");
-	await pack({}, f.ctx);
-	git(f.checkout, "push", "-q", "origin", `${committed}:refs/heads/work/ideas`);
-	const legacy = `refs/nosedive/dives/${f.heroId}/main/${id}`;
-	git(f.remote, "update-ref", legacy, committed);
-	await jump({ ref: id }, f.ctx);
-	const hook = rejectDelete(f.remote, legacy);
-	await assert.rejects(pack({}, f.ctx), /injected deletion failure/);
-	assert.equal(f.remoteRef(`refs/nosedive/${f.heroId}/dives/${id}`), "", "the own ref deletion was a safe completed prefix");
-	assert.equal(f.remoteRef(legacy), committed, "the refused deletion remains");
-	unlinkSync(hook);
-	await pack({}, f.ctx);
-	assert.equal(git(f.remote, "for-each-ref", "--format=%(refname)", "refs/nosedive"), "");
-});
-
-test("pack refuses an own ref it did not publish, even when it is an ancestor of HEAD", async () => {
+test("an own ref pack did not publish that the dive's branch holds loses nothing: pack goes on past it, leaving it as it was", async () => {
 	const f = fixture("pack-own-ancestor");
 	await jump({ ref: f.featId }, f.ctx);
 	const id = f.onDeck();
 	const first = f.commit("first.md", "first\n");
-	f.commit("second.md", "second\n");
+	const second = f.commit("second.md", "second\n");
 	const own = `refs/nosedive/${f.heroId}/dives/${id}`;
 	git(f.checkout, "push", "-q", "origin", `${first}:${own}`);
-	await assert.rejects(pack({}, f.ctx), /which this dive did not see/);
+	await pack({}, f.ctx);
 	assert.equal(f.remoteRef(own), first, "left as it was");
-	assert.equal(f.onDeck(), id);
+	assert.equal(f.remoteRef(`${own}.1`), second, "the work goes to the next generation, which holds it");
 });
 
 test("land refuses to delete a dive ref holding newer work than the landed work or the recorded tip", async () => {
@@ -617,21 +558,18 @@ test("an ignored path that became a directory during publication is left in plac
 	assert.equal(readFileSync(join(f.checkout, "node_modules", "dep.js"), "utf8"), "changed meanwhile\n", "a rebuildable file that is no longer the one seen is never deleted");
 });
 
-test("land finishes the cleanup of a landed record it published, when a hero ref deletion failed", async () => {
+test("land finishes the cleanup of a landed record it published, when moving the home onto it failed", async () => {
 	const f = fixture("land-hero-cleanup");
 	await jump({ ref: f.featId }, f.ctx);
 	const id = f.onDeck();
 	f.commit("idea.md", "an idea\n");
 	const heroRemote = git(f.hero, "remote", "get-url", "origin");
-	const legacy = `refs/nosedive/dives/${f.heroId}/main/${id}`;
-	git(f.hero, "push", "-q", "origin", `HEAD:${legacy}`);
-	const hook = rejectDelete(heroRemote, legacy);
-	await assert.rejects(land({}, f.ctx), /injected deletion failure/);
+	const hook = failHomeMove(f.hero);
+	await assert.rejects(land({}, f.ctx), HOME_MOVE_FAILED);
 	assert.match(git(heroRemote, "log", "-1", "--format=%s", "refs/heads/main"), /^land\(/, "the landed record was published");
 	assert.equal(f.onDeck(), id, "the dive is still on deck here");
 	unlinkSync(hook);
 	await land({}, f.ctx);
-	assert.equal(git(heroRemote, "for-each-ref", legacy), "", "the remaining cleanup finished");
 	assert.throws(() => f.onDeck(), "the dive is over here too");
 	assert.equal(git(heroRemote, "rev-list", "--count", "refs/heads/main", "--grep=^land("), "1", "no second record");
 });
@@ -657,10 +595,8 @@ test("land finishes its cleanup when someone pushed a commit on top of its lande
 	const id = f.onDeck();
 	f.commit("idea.md", "an idea\n");
 	const heroRemote = git(f.hero, "remote", "get-url", "origin");
-	const legacy = `refs/nosedive/dives/${f.heroId}/main/${id}`;
-	git(f.hero, "push", "-q", "origin", `HEAD:${legacy}`);
-	const hook = rejectDelete(heroRemote, legacy);
-	await assert.rejects(land({}, f.ctx), /injected deletion failure/);
+	const hook = failHomeMove(f.hero);
+	await assert.rejects(land({}, f.ctx), HOME_MOVE_FAILED);
 	const parent = tempDir("land-buried");
 	git(parent, "clone", "-q", heroRemote, "clone");
 	const clone = join(parent, "clone");
@@ -671,7 +607,6 @@ test("land finishes its cleanup when someone pushed a commit on top of its lande
 	const tip = git(heroRemote, "rev-parse", "refs/heads/main");
 	unlinkSync(hook);
 	await land({}, f.ctx);
-	assert.equal(git(heroRemote, "for-each-ref", legacy), "", "the cleanup finished");
 	assert.throws(() => f.onDeck(), "the dive is over here");
 	assert.equal(git(f.hero, "rev-parse", "main"), tip, "the home is at the latest published tip, not rewound to the record");
 	assert.equal(git(heroRemote, "rev-parse", "refs/heads/main"), tip, "and nothing was pushed");
@@ -683,10 +618,8 @@ test("a land rerun lands the dive as it is now, fast-forwarding what the failed 
 	const id = f.onDeck();
 	f.commit("idea.md", "an idea\n");
 	const heroRemote = git(f.hero, "remote", "get-url", "origin");
-	const legacy = `refs/nosedive/dives/${f.heroId}/main/${id}`;
-	git(f.hero, "push", "-q", "origin", `HEAD:${legacy}`);
-	const hook = rejectDelete(heroRemote, legacy);
-	await assert.rejects(land({}, f.ctx), /injected deletion failure/);
+	const hook = failHomeMove(f.hero);
+	await assert.rejects(land({}, f.ctx), HOME_MOVE_FAILED);
 	const published = f.remoteRef("refs/heads/work/ideas");
 	const late = f.commit("late.md", "made after the failure\n");
 	writeFileSync(join(f.hero, "late-hero.md"), "hero work after the failure\n");
@@ -703,7 +636,6 @@ test("a land rerun lands the dive as it is now, fast-forwarding what the failed 
 	assert.match(said, /commits the failed land had not published/);
 	assert.match(said, new RegExp(`${late.slice(0, 7)} add late\\.md`));
 	assert.match(said, /[0-9a-f]{7} late hero work/);
-	assert.equal(git(heroRemote, "for-each-ref", legacy), "", "the cleanup finished");
 	assert.throws(() => f.onDeck(), "the dive is over");
 });
 
@@ -713,10 +645,8 @@ test("a land rerun whose plan would rewrite what the failed run published refuse
 	const id = f.onDeck();
 	f.commit("idea.md", "an idea\n");
 	const heroRemote = git(f.hero, "remote", "get-url", "origin");
-	const legacy = `refs/nosedive/dives/${f.heroId}/main/${id}`;
-	git(f.hero, "push", "-q", "origin", `HEAD:${legacy}`);
-	const hook = rejectDelete(heroRemote, legacy);
-	await assert.rejects(land({}, f.ctx), /injected deletion failure/);
+	const hook = failHomeMove(f.hero);
+	await assert.rejects(land({}, f.ctx), HOME_MOVE_FAILED);
 	const published = f.remoteRef("refs/heads/work/ideas");
 	git(f.checkout, "reset", "-q", "--hard", "HEAD~1");
 	f.commit("other.md", "a different history\n");
@@ -783,6 +713,165 @@ test("a commit made on a scope after the run took its tips is never planned or p
 	writeFileSync(hook, `#!/bin/sh\n[ "$1" = committed ] || exit 0\ncase "$(cat)" in *refs/remotes/origin/main*) ;; *) exit 0;; esac\n[ -e "${guard}" ] && exit 0\n: > "${guard}"\nunset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE\ncd "${scope}" && echo late > late.md && git add -A && git -c user.name=O -c user.email=o@example.com commit -qm made-after-the-tips\nexit 0\n`, { mode: 0o755 });
 	await assert.rejects(land({}, f.ctx), /gained commits while this run was publishing/);
 	assert.equal(f.remoteRef("refs/heads/work/ideas"), "", "nothing was published");
+});
+
+// append-only-dive-refs: an origin where the teammate may not force push or delete refs, as a hosted repo without that permission.
+
+/**
+ * Makes a bare repo refuse every non-fast-forward update and every deletion, of any ref, as a host does to someone without its
+ * force-push permission. git's own `receive.denyNonFastForwards` and `receive.denyDeletes` cover only `refs/heads/*`, so a
+ * pre-receive hook holds every other ref, `refs/nosedive/*` included, to the same.
+ */
+function denyForce(remote: string): void {
+	git(remote, "config", "receive.denyNonFastForwards", "true");
+	git(remote, "config", "receive.denyDeletes", "true");
+	const zero = "0".repeat(40);
+	writeFileSync(join(remote, "hooks", "pre-receive"), `#!/bin/sh
+while read old new ref; do
+  if [ "$new" = "${zero}" ]; then echo "denied: deleting $ref needs force-push rights" >&2; exit 1; fi
+  if [ "$old" != "${zero}" ] && ! git merge-base --is-ancestor "$old" "$new"; then echo "denied: $ref is no fast-forward, which needs force-push rights" >&2; exit 1; fi
+done
+exit 0
+`, { mode: 0o755 });
+}
+
+const allRefs = (remote: string) => git(remote, "for-each-ref", "--format=%(refname) %(objectname)", "refs/nosedive");
+
+test("packs twice, the second not a fast-forward of the first, to an origin that denies force pushes and deletions: each pack writes a fresh ref, and jump takes the latest (append-only-dive-refs)", async () => {
+	const f = fixture("pack-deny-force");
+	denyForce(f.remote);
+	denyForce(f.heroRemote);
+	await jump({ ref: f.featId }, f.ctx);
+	const id = f.onDeck();
+	f.commit("idea.md", "an idea\n");
+	writeFileSync(join(f.checkout, "draft.md"), "first draft\n");
+	await pack({}, f.ctx);
+	const first = `refs/nosedive/${f.heroId}/dives/${id}`;
+	const wip = f.remoteRef(first);
+	assert.equal(git(f.remote, "show", `${wip}:draft.md`), "first draft");
+
+	// jump undoes the work-in-progress commit, so the next pack's tip does not contain the first's: not a fast-forward.
+	await jump({ ref: id }, f.ctx);
+	writeFileSync(join(f.checkout, "draft.md"), "second draft\n");
+	await pack({}, f.ctx);
+	const second = `${first}.1`;
+	const latest = f.remoteRef(second);
+	assert.equal(spawnSync("git", ["merge-base", "--is-ancestor", wip, latest], { cwd: f.remote }).status, 1, "the second pack is no fast-forward of the first");
+	assert.equal(f.remoteRef(first), wip, "the first pack's ref is left as it was");
+	assert.equal(allRefs(f.remote), `${first} ${wip}\n${second} ${latest}`);
+	assert.match(f.doc(id), new RegExp(`ref: ${latest}\\n`), "the record names the latest");
+	assert.ok(f.out.some((line) => line.includes(`- data: 2 commits kept on ${second} at ${latest.slice(0, 7)}`)), f.out.join("\n"));
+
+	await jump({ ref: id }, f.ctx);
+	assert.equal(readFileSync(join(f.checkout, "draft.md"), "utf8"), "second draft\n", "jump takes the latest pack");
+	writeFileSync(join(f.checkout, "draft.md"), "third draft\n");
+	await pack({}, f.ctx);
+	assert.equal(git(f.remote, "show", `${f.remoteRef(`${first}.2`)}:draft.md`), "third draft", "and a third pack goes to the next");
+	await jump({ ref: id }, f.ctx);
+	assert.equal(readFileSync(join(f.checkout, "draft.md"), "utf8"), "third draft\n");
+});
+
+test("lands to an origin that denies force pushes and deletions, leaving the dive's refs as they are (append-only-dive-refs)", async () => {
+	const f = fixture("land-deny-force");
+	await jump({ ref: f.featId }, f.ctx);
+	const id = f.onDeck();
+	f.commit("idea.md", "an idea\n");
+	writeFileSync(join(f.hero, "hero-work.md"), "hero work\n");
+	git(f.hero, "add", "-A");
+	git(f.hero, "commit", "-q", "-m", "hero work");
+	await pack({}, f.ctx);
+	await jump({ ref: id }, f.ctx);
+	f.commit("more.md", "more\n");
+	await pack({}, f.ctx);
+	await jump({ ref: id }, f.ctx);
+	const data = allRefs(f.remote);
+	const hero = allRefs(f.heroRemote);
+	assert.notEqual(data, "", "the packs left refs to delete");
+	denyForce(f.remote);
+	denyForce(f.heroRemote);
+
+	await land({}, f.ctx);
+	assert.throws(() => f.onDeck(), "the dive is over");
+	assert.equal(f.relOf(f.featId, id), "landed.dive", "the hero records it landed");
+	assert.equal(git(f.remote, "show", "refs/heads/work/ideas:more.md"), "more");
+	assert.equal(git(f.heroRemote, "show", "refs/heads/main:hero-work.md"), "hero work");
+	assert.equal(allRefs(f.remote), data, "the dive's refs are left on the scope's origin");
+	assert.equal(allRefs(f.heroRemote), hero, "and on the hero's");
+});
+
+test("refs an older version packed, under the bare name and the name before hero-dive-refs, still jump, and the next pack writes beside them (append-only-dive-refs)", async () => {
+	const f = fixture("pack-old-generations");
+	denyForce(f.remote);
+	await jump({ ref: f.featId }, f.ctx);
+	const id = f.onDeck();
+	const older = f.commit("older.md", "older\n");
+	const newer = f.commit("newer.md", "newer\n");
+	await pack({}, f.ctx);
+	const own = `refs/nosedive/${f.heroId}/dives/${id}`;
+	assert.equal(f.remoteRef(own), newer);
+	// An older version's leftover under the name before hero-dive-refs: older than any generation of the dive's own names.
+	const legacy = `refs/nosedive/dives/${f.heroId}/main/${id}`;
+	git(f.remote, "update-ref", legacy, older);
+
+	await jump({ ref: id }, f.ctx);
+	assert.equal(git(f.checkout, "rev-parse", "HEAD"), newer, "the bare name is newer than the name before hero-dive-refs");
+	const mine = f.commit("mine.md", "mine\n");
+	await pack({}, f.ctx);
+	assert.equal(f.remoteRef(`${own}.1`), mine);
+	assert.equal(f.remoteRef(own), newer, "the older refs are left");
+	assert.equal(f.remoteRef(legacy), older);
+	await jump({ ref: id }, f.ctx);
+	assert.equal(git(f.checkout, "rev-parse", "HEAD"), mine);
+});
+
+test("a pack with no work, once the dive has refs, keeps its tip on the next one, so the next jump does not take the older work back up (append-only-dive-refs)", async () => {
+	const f = fixture("pack-no-work-refs");
+	denyForce(f.remote);
+	await jump({ ref: f.featId }, f.ctx);
+	const id = f.onDeck();
+	const committed = f.commit("idea.md", "an idea\n");
+	await pack({}, f.ctx);
+	await jump({ ref: id }, f.ctx);
+	git(f.checkout, "reset", "-q", "--hard", "HEAD~1");
+	const base = git(f.checkout, "rev-parse", "HEAD");
+	await pack({}, f.ctx);
+	const own = `refs/nosedive/${f.heroId}/dives/${id}`;
+	assert.equal(f.remoteRef(own), committed, "the earlier pack is left");
+	assert.equal(f.remoteRef(`${own}.1`), base, "the empty pack's tip is the newest");
+	assert.ok(f.out.some((line) => line.includes("- data: no work")));
+	await jump({ ref: id }, f.ctx);
+	assert.equal(git(f.checkout, "rev-parse", "HEAD"), base, "the dropped work stays dropped");
+});
+
+test("jump takes up the ref the dive's record names over a higher generation, as an older version's in-place pack leaves it, warns, and records the newest, so the next pack goes past them all (record-picks-the-ref)", async () => {
+	const f = fixture("jump-recorded-ref");
+	await jump({ ref: f.featId }, f.ctx);
+	const id = f.onDeck();
+	f.commit("idea.md", "an idea\n");
+	await pack({}, f.ctx);
+	await jump({ ref: id }, f.ctx);
+	f.commit("more.md", "more\n");
+	await pack({}, f.ctx);
+	const own = `refs/nosedive/${f.heroId}/dives/${id}`;
+	const second = f.remoteRef(`${own}.1`);
+	assert.match(f.doc(id), new RegExp(`ref: ${second}\\n`));
+	// An older version, which moved the dive's one ref in place, packs the dive again: the bare ref forced to its work, its record naming that.
+	const older = f.commit("older.md", "an older version's work\n");
+	git(f.checkout, "push", "-q", "--force", "origin", `${older}:${own}`);
+	const docPath = join(f.hero, "kb", `${id}.md`);
+	writeFileSync(docPath, f.doc(id).replace(`ref: ${second}\n`, `ref: ${older}\n`));
+	git(f.hero, "commit", "-qam", "an older version's pack");
+	git(f.hero, "push", "-q", "origin", "HEAD:main");
+
+	await jump({ ref: id }, f.ctx);
+	assert.equal(git(f.checkout, "rev-parse", "HEAD"), older, "the work the record names, not the higher generation's");
+	assert.ok(f.err.some((line) => line.startsWith(`warning: data: the dive's newest ref, ${own}.1, is at ${second.slice(0, 7)}, not at ${older.slice(0, 7)}, which its record names, so jump took up ${own} instead`) && line.includes("upgrade every teammate before anyone packs the dive again")), f.err.join("\n"));
+	assert.match(f.doc(id), new RegExp(`ref: ${second}\\n`), "the record names the newest, so every ref there counts as seen");
+	const mine = f.commit("mine.md", "mine\n");
+	await pack({}, f.ctx);
+	assert.equal(f.remoteRef(`${own}.2`), mine, "the next pack goes past them, to the next generation");
+	assert.equal(f.remoteRef(`${own}.1`), second, "every earlier ref is left");
+	assert.equal(f.remoteRef(own), older);
 });
 
 test("a hero commit made between reading the dive and taking the tips is refused, not published under the older read", async () => {

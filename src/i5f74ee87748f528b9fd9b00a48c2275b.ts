@@ -15,9 +15,20 @@ export async function i5f74ee87748f528b9fd9b00a48c2275b(args: Args, ctx: Ctx): P
 	if (refused.length > 0) throw new Error(`read-only scopes hold work with nowhere to go, so nothing was packed:\n  ${refused.join("\n  ")}`);
 
 	let lines: string[] = [];
-	await putDown(dive, ctx.capes[0]!.version, "pack", ({ puts, refs, own }) => {
-		lines = puts.map((put) => (put.sha ? `- ${put.name}: ${put.commits.length} commit${put.commits.length === 1 ? "" : "s"} kept on ${own} at ${put.sha.slice(0, 7)}` : `- ${put.name}: no work`));
-		return { action: "pack", label: "packed", state: "packed", summary: `${me} put it down`, meta: { diver: null, packer: me }, scopes: scopesWith(hero, dive.doc, refs), lines: [`${me} put it down.`, "", ...lines] };
-	});
+	// --sure goes past refs of the dive its record did not see, leaving each on origin as it is (unseen-ref-recovery).
+	const done = await putDown(
+		dive,
+		ctx.capes[0]!.version,
+		"pack",
+		({ puts, refs, passed }) => {
+			lines = [
+				...puts.map((put) => (put.sha ? `- ${put.name}: ${put.commits.length} commit${put.commits.length === 1 ? "" : "s"} kept on ${put.ref} at ${put.sha.slice(0, 7)}` : `- ${put.name}: no work`)),
+				...passed.map((line) => `- ${line}; put down past it`),
+			];
+			return { action: "pack", label: "packed", state: "packed", summary: `${me} put it down`, meta: { diver: null, packer: me }, scopes: scopesWith(hero, dive.doc, refs), lines: [`${me} put it down.`, "", ...lines] };
+		},
+		{ sure: args.sure === true },
+	);
 	ctx.out(`packed ${String(dive.doc.fm.name)}${lines.length > 0 ? `\n${lines.join("\n")}` : ""}`);
+	for (const warning of done.warnings) ctx.err(warning);
 }

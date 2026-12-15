@@ -7,9 +7,12 @@ import type { LocalStep, RemoteUpdate, Sha, Step } from "nosedive-core";
 import { executeGates, heroDocs, linksOf, scriptOf, type GateResult, type Selected } from "./i01a1b131e31f7b329bc1c4389343491a.ts";
 import { reachedFeats } from "./iffb5aa30b4e659e68b40ad7dee378a62.ts";
 import { i01a204ebcf5f70688426370343467752 as refuseOwnScopes } from "./i01a204ebcf5f70688426370343467752.ts";
-import { i01a1c72ba0a67a64836f167c23ffa097 as diveOnDeck, type Dive, assertHeld, carry, diveRefs, dropRenderSentinels, heroRef, durableFeat, emailOf, fetchHome, heroDoc, homeUpdate, homeTarget, keyOf, localDiveRefs, packIgnored, planHome, readOnlyRefusals, recordOn, replanning, scopesWith } from "./i01a1c72ba0a67a64836f167c23ffa097.ts";
+import { i01a1c72ba0a67a64836f167c23ffa097 as diveOnDeck, type Dive, assertHeld, carry, diveRefs, dropRenderSentinels, heroRef, durableFeat, emailOf, fetchHome, heroDoc, homeUpdate, homeTarget, keyOf, packIgnored, planHome, readOnlyRefusals, recordOn, recordedGeneration, replanning, scopesWith, superseded } from "./i01a1c72ba0a67a64836f167c23ffa097.ts";
 import { sectionChange } from "./i01a1c72ba0b57a0c80e3fdd641d001a8.ts";
 import { i01a1c72ba0c37d27a058e908481307c3 as runGit } from "./i01a1c72ba0c37d27a058e908481307c3.ts";
+
+/** How a land refused on a ref of the dive its record did not see is got past, which deletes no ref (unseen-ref-recovery). */
+const LAND_UNSEEN_RECOVERY = "take it in by merging it into the dive's branch, or pack the dive --sure, which puts it down past it and leaves it on origin, then jump it again and land it; no ref need be deleted";
 
 export async function i3b8461aa9eac5f10837c2515b5231e78(args: Args, ctx: Ctx): Promise<void> {
 	const hero = findBridge(ctx.cwd);
@@ -140,32 +143,32 @@ export async function i3b8461aa9eac5f10837c2515b5231e78(args: Args, ctx: Ctx): P
 			const trunk = work ? null : fetchExact(scope.dir, "origin", [`refs/heads/${scope.trunk}`])[`refs/heads/${scope.trunk}`] ?? null;
 			const base = work ?? trunk;
 			const head = runGit(scope.dir, "rev-parse", "HEAD").text;
-			const seen = diveRefs(scope.dir, id);
+			const seen = diveRefs(scope.dir, hero.id, id);
 			const sourceRef = `refs/nosedive-source/${hero.id}/${id}/${scope.repoId}`;
-			// What this checkout held before it stamped, written down so a retry still knows the unstamped tips it may delete.
+			// What this checkout held before it stamped, written down so a retry still knows the unstamped tips the dive's refs may hold.
 			const source = runGit(scope.dir, "rev-parse", "--verify", "-q", sourceRef).text;
 			// The tip this land published, written down before it pushed: in recovery it is the only thing the dive's refs may be judged against.
 			const landedRef = `refs/nosedive-landed-scope/${hero.id}/${id}/${scope.repoId}`;
 			const landedTip = runGit(scope.dir, "rev-parse", "--verify", "-q", landedRef).text;
 			const kept = (sha: Sha) => sha === scope.ref || (landedTip !== "" && runGit(scope.dir, "merge-base", "--is-ancestor", sha, landedTip).ok) || (source !== "" && runGit(scope.dir, "merge-base", "--is-ancestor", sha, source).ok) || (scope.ref !== undefined && runGit(scope.dir, "merge-base", "--is-ancestor", sha, scope.ref).ok) || runGit(scope.dir, "merge-base", "--is-ancestor", sha, head).ok;
-			const lost = seen.filter(({ sha }) => !kept(sha));
-			if (lost.length > 0) throw new Error(`nothing was landed: ${scope.name}: ${lost.map(({ ref, sha }) => `${ref} is at ${sha.slice(0, 7)}`).join(", ")}, work this dive did not see and the landed work does not hold: jump the dive to take it in, or delete the ref by hand`);
+			// A ref of the generation the record names, or an older one, is a pack the dive took up since (append-only-dive-refs).
+			const recordedAt = recordedGeneration(seen, scope.ref);
+			const lost = seen.filter(({ sha, generation }) => !kept(sha) && !superseded(generation, recordedAt));
+			if (lost.length > 0) throw new Error(`nothing was landed: ${scope.name}: ${lost.map(({ ref, sha }) => `${ref} is at ${sha.slice(0, 7)}`).join(", ")}, work this dive did not see and the landed work does not hold: ${LAND_UNSEEN_RECOVERY}`);
 			const stampedHead = base && runGit(scope.dir, "rev-list", "--count", `${base}..${head}`).text === "0" ? undefined : stampRange(scope.dir, base, head, trailers);
 			const updates: RemoteUpdate[] = [];
 			if (stampedHead) {
 				updates.push({ ref: `refs/heads/${scope.branch}`, old: work, new: stampedHead.tip, fastForward: true, publishes: stampedHead.made });
 				notes.push(`- ${scope.name}: pushed ${stampedHead.tip.slice(0, 7)} to ${scope.branch}`);
 			} else notes.push(`- ${scope.name}: unchanged`);
-			for (const { ref, sha } of seen) updates.push({ ref, old: sha, new: null, fastForward: false });
+			// The dive's refs stay on origin as they are: deleting one needs a right a teammate may not have, and the landed
+			// record in the hero is what ends the dive, so nothing reads them again (append-only-dive-refs).
 			const tip = stampedHead?.tip ?? head;
 			// The branch moves to the stamped commits before anything is pushed, so a retry finds its own published tip at HEAD.
 			pin(scope.dir, head, [tip]);
 			if (landedTip !== "") later.push(...runGit(scope.dir, "log", "--reverse", "--format=%h %s", `${landedTip}..${head}`).text.split("\n").filter(Boolean).map((line) => `  ${scope.name}: ${line}`));
 			steps.push({ repo: scope.name, dir: scope.dir, local: { moves: [...(tip !== head ? [{ ref: branch, old: head, new: tip }] : []), { ref: sourceRef, old: source || null, new: source || head }, { ref: landedRef, old: landedTip || null, new: tip }] } });
-			const moves = [
-				...localDiveRefs(scope.dir, id).map(({ ref, sha }) => ({ ref, old: sha, new: null })),
-			];
-			steps.push({ repo: scope.name, dir: scope.dir, ...(updates.length > 0 ? { remote: { name: "origin", updates } } : {}), local: { moves } });
+			if (updates.length > 0) steps.push({ repo: scope.name, dir: scope.dir, remote: { name: "origin", updates } });
 			// Left where it landed, its branch gone: the work branch holds it now.
 			after.push({ repo: scope.name, dir: scope.dir, local: { head: { from: { branch: dive.branch }, to: { detached: tip } }, drop: [{ ref: branch, old: tip, new: null }, { ref: sourceRef, old: source || head, new: null }, { ref: landedRef, old: tip, new: null }] } });
 		}
@@ -201,25 +204,23 @@ export async function i3b8461aa9eac5f10837c2515b5231e78(args: Args, ctx: Ctx): P
 		const cleared = new Map<string, string | undefined>([...dive.scopes.map((scope): [string, undefined] => [scope.repoId, undefined]), [hero.id!, undefined]]);
 		const doc = heroDoc(hero, id)!;
 		const made = already ? { tip: heroTip } : recordOn(hero, heroTip, keyOf(hero, doc), { action: "land", label: "landed", summary: `${me} landed it`, state: "landed", meta: { diver: null }, scopes: scopesWith(hero, doc, cleared), lines: [`${me} landed it.`, "", ...notes] }, version);
-		const heroSeen = diveRefs(hero.dir, id);
+		const heroSeen = diveRefs(hero.dir, hero.id, id);
 		const recorded = heroRef(hero, dive.doc);
 		// What the dive branch held when this land first ran; in recovery the dive's refs are judged against it, not against what the branch holds now.
 		const heroSrcRef = `refs/nosedive-landed-src/${hero.id}/${id}`;
 		const heroSrc = runGit(hero.dir, "rev-parse", "--verify", "-q", heroSrcRef).text;
 		pin(hero.dir, head0, []);
 		if (heroSrc !== "") later.push(...runGit(hero.dir, "log", "--reverse", "--format=%h %s", `${heroSrc}..${head0}`).text.split("\n").filter(Boolean).map((line) => `  hero: ${line}`));
-		const lostHero = heroSeen.filter(({ sha }) => !(sha === recorded || (recorded !== undefined && runGit(hero.dir, "merge-base", "--is-ancestor", sha, recorded).ok) || runGit(hero.dir, "merge-base", "--is-ancestor", sha, d0).ok || (heroSrc !== "" && runGit(hero.dir, "merge-base", "--is-ancestor", sha, heroSrc).ok)));
-		if (lostHero.length > 0) throw new Error(`nothing was landed: hero: ${lostHero.map(({ ref, sha }) => `${ref} is at ${sha.slice(0, 7)}`).join(", ")}, work this dive did not see and the landed work does not hold: jump the dive to take it in, or delete the ref by hand`);
+		const heroRecordedAt = recordedGeneration(heroSeen, recorded);
+		const lostHero = heroSeen.filter(({ sha, generation }) => !(sha === recorded || superseded(generation, heroRecordedAt) || (recorded !== undefined && runGit(hero.dir, "merge-base", "--is-ancestor", sha, recorded).ok) || runGit(hero.dir, "merge-base", "--is-ancestor", sha, d0).ok || (heroSrc !== "" && runGit(hero.dir, "merge-base", "--is-ancestor", sha, heroSrc).ok)));
+		if (lostHero.length > 0) throw new Error(`nothing was landed: hero: ${lostHero.map(({ ref, sha }) => `${ref} is at ${sha.slice(0, 7)}`).join(", ")}, work this dive did not see and the landed work does not hold: ${LAND_UNSEEN_RECOVERY}`);
 		if (!already) steps.push({ repo: "hero", dir: hero.dir, local: { moves: [{ ref: markerRef, old: marker ?? null, new: made.tip }, { ref: heroSrcRef, old: heroSrc || null, new: heroSrc || head0 }] } });
 		steps.push({
 			repo: "hero",
 			dir: hero.dir,
-			remote: { name: up.remote, updates: [...(already && heroTip === homePlan.tip ? [] : [homeUpdate(homePlan, made.tip, [...set, ...(already ? [] : [made.tip])])]), ...heroSeen.map(({ ref, sha }): RemoteUpdate => ({ ref, old: sha, new: null, fastForward: false }))] },
+			remote: { name: up.remote, updates: already && heroTip === homePlan.tip ? [] : [homeUpdate(homePlan, made.tip, [...set, ...(already ? [] : [made.tip])])] },
 			local: {
-				moves: [
-					{ ref: `refs/heads/${home}`, old: homePlan.old, new: made.tip },
-					...localDiveRefs(hero.dir, id).map(({ ref, sha }) => ({ ref, old: sha, new: null })),
-				],
+				moves: [{ ref: `refs/heads/${home}`, old: homePlan.old, new: made.tip }],
 				head: { from: { branch: dive.branch }, to: { branch: home } },
 				files: { from: head0, to: made.tip },
 				drop: [{ ref: branch, old: head0, new: null }],

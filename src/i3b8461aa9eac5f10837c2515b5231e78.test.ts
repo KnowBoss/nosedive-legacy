@@ -42,8 +42,8 @@ test("stamps and pushes the work to its feat's branch and the hero's to its home
 	assert.equal(git(f.hero, "log", "-1", "--format=%(trailers:only,unfold)"), nosedive);
 	assert.equal(git(f.checkout, "log", "-1", "--format=%s"), "add idea.md");
 	assert.equal(git(f.checkout, "log", "-1", "--format=%an %ae %aI"), author, "the same author");
-	assert.equal(git(f.remote, "for-each-ref", "refs/nosedive"), "", "the dive's refs are gone, under its old name too");
-	assert.equal(git(f.hero, "ls-remote", "origin", `refs/nosedive/${f.heroId}/dives/*`), "", "the hero's too");
+	assert.equal(git(f.remote, "for-each-ref", "--format=%(refname)", "refs/nosedive").split("\n").length, 2, "the dive's refs are left, under its old name too (append-only-dive-refs)");
+	assert.notEqual(git(f.hero, "ls-remote", "origin", `refs/nosedive/${f.heroId}/dives/*`), "", "the hero's too");
 	const trunk = git(f.hero, "ls-remote", "origin", "refs/heads/main").split("\t")[0];
 	assert.equal(git(f.hero, "rev-parse", "HEAD"), trunk, "the hero's work and record are on trunk");
 	assert.equal(git(f.hero, "log", "-1", "--format=%(trailers:only,unfold)", "HEAD^"), trailers, "the hero's work is stamped too");
@@ -246,12 +246,10 @@ test("a rerun after the hero record is published runs the gates on commits made 
 	const strict = gate(f, "strict", `const { existsSync } = await import("node:fs");\nif (existsSync(${guard})) throw new Error("late work breaks it");`);
 	declare(join(f.hero, "kb", `${id}.md`), strict, "rel: land.gate");
 	commitAll(f, "gate");
-	const heroRemote = git(f.hero, "remote", "get-url", "origin");
-	const legacy = `refs/nosedive/dives/${f.heroId}/main/${id}`;
-	git(f.hero, "push", "-q", "origin", `HEAD:${legacy}`);
-	const hook = join(heroRemote, "hooks", "pre-receive");
-	writeFileSync(hook, `#!/bin/sh\nwhile read old new ref; do\n  if [ "$new" = "0000000000000000000000000000000000000000" ] && [ "$ref" = "${legacy}" ]; then\n    echo "injected deletion failure" >&2\n    exit 1\n  fi\ndone\nexit 0\n`, { mode: 0o755 });
-	await assert.rejects(land({}, f.ctx), /injected deletion failure/);
+	// The record is published, then moving the home onto it fails here, as a crash between the two would leave it.
+	const hook = join(git(f.hero, "rev-parse", "--path-format=absolute", "--git-common-dir"), "hooks", "reference-transaction");
+	writeFileSync(hook, `#!/bin/sh\n[ "$1" = prepared ] || exit 0\nif grep -q " refs/heads/main$"; then\n  echo "injected home move failure" >&2\n  exit 1\nfi\nexit 0\n`, { mode: 0o755 });
+	await assert.rejects(land({}, f.ctx), /injected home move failure|refs were not moved/);
 	const published = f.remoteRef("refs/heads/work/ideas");
 	f.commit("late.md", "made after the failure\n");
 	rmSync(hook);

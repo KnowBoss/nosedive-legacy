@@ -4,7 +4,7 @@ import { spawnSync } from "node:child_process";
 import { test } from "node:test";
 import { i01a1335485c67c95b7efdf2f0e03cfd6 as findBridge } from "nosedive-core";
 import { digestOf, featNameOf, type KindMeta } from "nosedive-core";
-import { i01a1c72ba0a67a64836f167c23ffa097 as diveOnDeck, LEGACY_ID, RENDER_SENTINELS, diveBranch, dropRenderSentinels, diveLinks, diverOf, featIdOf, heroDoc, isDive, isWip, moveLinks, openDives, parseDiveBranch, tokenOf, wip, readScopes, scopesWith } from "./i01a1c72ba0a67a64836f167c23ffa097.ts";
+import { i01a1c72ba0a67a64836f167c23ffa097 as diveOnDeck, LEGACY_ID, RENDER_SENTINELS, diveBranch, dropRenderSentinels, diveLinks, diverOf, featIdOf, heroDoc, isDive, isWip, moveLinks, openDives, parseDiveBranch, tokenOf, wip, readScopes, scopesWith, diveRefGeneration, recordedGeneration, superseded, takenDiveRef } from "./i01a1c72ba0a67a64836f167c23ffa097.ts";
 import { i0e2024913efd5dc8afe194f5650bda20 as jump } from "./i0e2024913efd5dc8afe194f5650bda20.ts";
 import { i01a1335482f876d6808aec457f512e80 as readKbDoc } from "nosedive-core";
 import { i01a18e8044c97daeb0498ee7ad07bf43 as canonicalKinds } from "nosedive-core";
@@ -340,4 +340,67 @@ test("jump, pack, bail and land drop a render sentinel from a scope's checkout b
 	await bail({ reason: "a test" }, g.ctx);
 	assert.equal(pushurls(g.checkout), "");
 	assert.ok(g.err.includes(`data: removed legacy nosedive's read-only pushurl (${READ_ONLY}) from its worktree config`));
+});
+
+const HERO = "01a1c72b-0000-7000-8000-000000000001";
+const OTHER_HERO = "01a1c72b-0000-7000-8000-000000000002";
+const DIVE = "01a1c72b-0000-7000-8000-00000000000d";
+const OTHER_DIVE = "01a1c72b-0000-7000-8000-00000000000e";
+const own = `refs/nosedive/${HERO}/dives/${DIVE}`;
+
+test("diveRefGeneration orders a dive's refs by their number, not their text, and knows only this hero's refs of this dive (append-only-dive-refs)", () => {
+	assert.equal(diveRefGeneration(own, HERO, DIVE), 0, "the bare name is the first pack");
+	assert.equal(diveRefGeneration(`${own}.1`, HERO, DIVE), 1);
+	assert.equal(diveRefGeneration(`${own}.9`, HERO, DIVE), 9);
+	assert.equal(diveRefGeneration(`${own}.10`, HERO, DIVE), 10, ".10 is newer than .9, though it sorts before it as text");
+	assert.equal(diveRefGeneration(`${own}.0`, HERO, DIVE), undefined, "no pack writes .0: generation 0 is the bare name");
+	assert.equal(diveRefGeneration(`${own}.01`, HERO, DIVE), undefined);
+	assert.equal(diveRefGeneration(`${own}.x`, HERO, DIVE), undefined);
+	assert.equal(diveRefGeneration(`refs/nosedive/dives/${HERO}/main/${DIVE}`, HERO, DIVE), -1, "the name before hero-dive-refs, older than any other");
+	assert.equal(diveRefGeneration(`refs/nosedive/dives/${HERO}/feat/a/${DIVE}`, HERO, DIVE), -1, "its hero branch may hold a slash");
+	assert.equal(diveRefGeneration(`refs/nosedive/${OTHER_HERO}/dives/${DIVE}`, HERO, DIVE), undefined, "another hero's ref is not this dive's");
+	assert.equal(diveRefGeneration(`refs/nosedive/${OTHER_HERO}/dives/${DIVE}.3`, HERO, DIVE), undefined);
+	assert.equal(diveRefGeneration(`refs/nosedive/dives/${OTHER_HERO}/main/${DIVE}`, HERO, DIVE), undefined, "nor its name before hero-dive-refs");
+	assert.equal(diveRefGeneration(`refs/nosedive/${HERO}/dives/${OTHER_DIVE}`, HERO, DIVE), undefined, "another dive's is not");
+	assert.equal(diveRefGeneration(`refs/nosedive/${HERO}/orphans/${DIVE}`, HERO, DIVE), undefined);
+	assert.equal(diveRefGeneration(`refs/nosedive/${OTHER_HERO}/dives/${DIVE}.2`, undefined, DIVE), 2, "with no hero id, any hero's segment");
+});
+
+test("recordedGeneration is the newest generation holding the recorded sha, and superseded holds every ref at or before it (append-only-dive-refs)", () => {
+	const refs = [
+		{ ref: `${own}.10`, sha: "c", generation: 10 },
+		{ ref: `${own}.9`, sha: "b", generation: 9 },
+		{ ref: `${own}.2`, sha: "a", generation: 2 },
+		{ ref: own, sha: "a", generation: 0 },
+		{ ref: `refs/nosedive/dives/${HERO}/main/${DIVE}`, sha: "z", generation: -1 },
+	];
+	assert.equal(recordedGeneration(refs, "b"), 9);
+	assert.equal(recordedGeneration(refs, "c"), 10, ".10 above .9");
+	assert.equal(recordedGeneration(refs, "a"), 2, "the same sha at two generations names the higher");
+	assert.equal(recordedGeneration(refs, "z"), undefined, "a name from before hero-dive-refs names no generation");
+	assert.equal(recordedGeneration(refs, "y"), undefined, "nor a sha no ref holds");
+	assert.equal(recordedGeneration(refs, undefined), undefined, "nor no record");
+	assert.equal(recordedGeneration([], "a"), undefined);
+
+	assert.equal(superseded(9, 10), true);
+	assert.equal(superseded(10, 10), true, "the recorded generation itself was seen");
+	assert.equal(superseded(10, 9), false, ".10 is past a record at .9");
+	assert.equal(superseded(0, 0), true);
+	assert.equal(superseded(1, 0), false);
+	assert.equal(superseded(-1, 0), true, "a name from before hero-dive-refs is older than generation 0");
+	assert.equal(superseded(0, undefined), false, "no record supersedes nothing");
+});
+
+test("takenDiveRef takes the ref holding the sha the record names, else the newest (record-picks-the-ref)", () => {
+	const refs = [
+		{ ref: `${own}.2`, sha: "b", generation: 2 },
+		{ ref: `${own}.1`, sha: "a", generation: 1 },
+		{ ref: own, sha: "c", generation: 0 },
+	];
+	assert.equal(takenDiveRef(refs, "c")?.ref, own, "an older version's in-place pack, under a lower generation");
+	assert.equal(takenDiveRef(refs, "b")?.ref, `${own}.2`);
+	assert.equal(takenDiveRef(refs, "y")?.ref, `${own}.2`, "a sha no ref holds: the newest");
+	assert.equal(takenDiveRef(refs, undefined)?.ref, `${own}.2`, "no record: the newest");
+	assert.equal(takenDiveRef([], "a"), undefined);
+	assert.equal(takenDiveRef([{ ref: `${own}.1`, sha: "a", generation: 1 }, { ref: own, sha: "a", generation: 0 }], "a")?.ref, `${own}.1`, "the same sha at two generations: the higher");
 });

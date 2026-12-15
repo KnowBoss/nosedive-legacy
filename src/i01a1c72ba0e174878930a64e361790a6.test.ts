@@ -323,6 +323,40 @@ test("two turns then a land leave each section once on the home, and no empty co
 	assert.equal(git(f.hero, "branch", "--list", "nosedive-*"), "");
 });
 
+test("two turns after the hero's own work land once each, dropping only the turns' copies and keeping the dive's other edits to its doc (land-drops-turn-copies)", async () => {
+	const f = await setup("land-copies");
+	const origin = git(f.hero, "remote", "get-url", "origin");
+	const base = git(f.hero, "rev-parse", "main");
+	// The hero's own work comes first, so each turn's copy on the home has another parent, and another sha, than the turn.
+	writeFileSync(join(f.hero, "kb", "notes.md"), "the hero's own work\n");
+	git(f.hero, "add", "kb/notes.md");
+	git(f.hero, "commit", "-q", "-m", "the hero's own work");
+	assert.equal(await f.run(["One.", "--label", "First"]), 0, f.err.join("\n"));
+	assert.equal(await f.run(["Two.", "--label", "Second"]), 0, f.err.join("\n"));
+	assert.equal(git(f.hero, "rev-list", "--count", `${base}..main`), "2", "both turns' copies are on the home");
+	assert.notEqual(git(f.hero, "rev-parse", "main"), git(f.hero, "rev-parse", "HEAD"), "the copies are not the dive branch's commits");
+	// An edit to the dive's doc on the dive branch alone, which is no turn's copy, rides with the hero's work.
+	const path = join(f.hero, "kb", `${f.id}.md`);
+	writeFileSync(path, `${readFileSync(path, "utf8").trimEnd()}\n\nAn edit on the dive branch alone.\n`);
+	git(f.hero, "commit", "-q", "-am", "an edit to the dive's doc");
+
+	await land({}, f.plain);
+	assert.equal(f.err.join(""), "");
+	assert.equal(git(f.hero, "symbolic-ref", "--short", "HEAD"), "main");
+	const doc = git(origin, "show", `refs/heads/main:kb/${f.id}.md`);
+	assert.equal(heading(doc, "First"), 1);
+	assert.equal(heading(doc, "Second"), 1);
+	assert.equal(heading(doc, "landed"), 1);
+	assert.equal((doc.match(/^An edit on the dive branch alone\.$/gm) ?? []).length, 1, "the dive-only edit is kept");
+	assert.equal(git(origin, "show", "refs/heads/main:kb/notes.md"), "the hero's own work", "the hero's own work landed");
+	const subjects = git(f.hero, "log", "--reverse", "--format=%s", `${base}..main`).split("\n");
+	assert.deepEqual(subjects.slice(0, 4), ["pass: turn", "pass: turn", "the hero's own work", "an edit to the dive's doc"], "each turn once, then the dive's other commits");
+	assert.equal(subjects.length, 5, "and the land record");
+	for (const commit of git(f.hero, "rev-list", `${base}..main`).split("\n")) assert.notEqual(git(f.hero, "diff-tree", "--no-commit-id", "--name-only", "-r", commit), "", `${commit} changes something`);
+	assert.equal(git(origin, "rev-parse", "refs/heads/main"), git(f.hero, "rev-parse", "main"));
+	assert.equal(git(f.hero, "branch", "--list", "nosedive-*"), "");
+});
+
 test("land pushes a turn that could not be, with its record", async () => {
 	const f = await setup("land-kept");
 	const origin = git(f.hero, "remote", "get-url", "origin");

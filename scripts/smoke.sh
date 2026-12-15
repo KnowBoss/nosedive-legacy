@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Smoke-tests legacy as a hero wears it, through a real core launcher: seeds a hero, wears legacy at this checkout's
-# HEAD commit (core builds the cape from it), then runs the loop: jump -> commit -> pack -> jump -> land -> drop, and jump -> bail.
+# HEAD commit (core builds the cape from it), then runs the loop: jump -> commit -> pack -> jump -> crud and two turns -> land -> drop, and jump -> bail.
 # Usage: scripts/smoke.sh [<built nosedive-core checkout>] [<legacy checkout>]
 set -euo pipefail
 CORE_DIR=$(cd "${1:-${NOSEDIVE_CORE_DIR:-../nosedive-core}}" && pwd)
@@ -108,9 +108,18 @@ step "jump bare: takes the packed dive back"
 nd jump
 test "$(git -C workspace/data log -1 --format=%s)" = "some work" || fail "jump did not bring the packed work back"
 
-step "land"
+step "a crud commit on the dive branch, then two turns, each put on the home under another sha"
+nd crud "$FEAT" --gist "Ideas, nearly there" > /dev/null
+nd pass --turn "$DIVE" "First turn." --label first
+nd pass --turn "$DIVE" "Second turn." --label second
+turns() { grep -c '^## [^ ]* \(first\|second\)$' || true; }
+test "$(git show "main:$ROOT_DIR/$DIVE.md" | turns)" = 2 || fail "the turns are not both on the home"
+
+step "land: drops the turns' copies, lands the crud commit (land-drops-turn-copies)"
 nd land
 has "$ROOT_DIR/$FEAT.md" "rel: landed.dive" "the feat does not link the dive as landed"
+has "$ROOT_DIR/$FEAT.md" "Ideas, nearly there" "the crud commit on the dive branch did not land"
+test "$(turns < "$ROOT_DIR/$DIVE.md")" = 2 || fail "the home does not hold each turn once"
 test "$(git -C "$W/data.git" log -1 --format=%s work/ideas)" = "some work" || fail "the work is not on data's work/ideas"
 test "$(git -C "$W/hero.git" rev-parse main)" = "$(git rev-parse main)" || fail "the hero's records were not pushed"
 
@@ -131,4 +140,4 @@ nd bail --reason "smoke: bail works"
 has "$ROOT_DIR/$OTHER.md" "rel: bailed.dive" "the feat does not link the dive as bailed"
 test "$(git symbolic-ref --short HEAD)" = main || fail "bail did not return the hero to main"
 
-printf '\nsmoke passed: dive %s jumped, packed, jumped, landed and dropped; another jumped and bailed\n' "$DIVE"
+printf '\nsmoke passed: dive %s jumped, packed, jumped, turned twice, landed and dropped; another jumped and bailed\n' "$DIVE"

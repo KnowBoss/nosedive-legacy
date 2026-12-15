@@ -173,7 +173,16 @@ export async function i3b8461aa9eac5f10837c2515b5231e78(args: Args, ctx: Ctx): P
 		// The hero's own work, replayed onto the home as it is to be published, then stamped; a conflict is met here, before any scope is pushed.
 		const heroSrcAtPlan = runGit(hero.dir, "rev-parse", "--verify", "-q", `refs/nosedive-landed-src/${hero.id}/${id}`).text;
 		const d0 = report?.tip ?? head0;
-		const work = runGit(hero.dir, "rev-list", "--reverse", "--topo-order", already ? head0 : d0, "--not", ...(already && heroSrcAtPlan !== "" ? [heroSrcAtPlan] : [`refs/heads/${home}`])).text.split("\n").filter(Boolean);
+		const from = already ? head0 : d0;
+		// Each turn's copy is on the home already (see turn), under another sha once the dive branch holds other work, so a dive
+		// commit the home holds a copy of is left out: merged again onto the turns after it, it would conflict (land-drops-turn-copies).
+		// Only an exact copy, its diff byte for byte that of a home commit `--cherry-mark` pairs it with (blob ids aside): patch-id
+		// ignores whitespace, and a near copy left out would be lost, so it is replayed and conflicts instead.
+		const marked = (side: string) => runGit(hero.dir, "rev-list", side, "--cherry-mark", "--no-merges", `${homePlan.tip}...${from}`).text.split("\n").filter((line) => line.startsWith("=")).map((line) => line.slice(1).trim());
+		const diff = (sha: Sha) => runGit(hero.dir, "diff-tree", "-p", "--no-color", "--full-index", "--no-commit-id", sha).text.split("\n").filter((line) => !line.startsWith("index ")).join("\n");
+		const homeDiffs = new Set(marked("--left-only").map(diff));
+		const copies = new Set(marked("--right-only").filter((sha) => homeDiffs.has(diff(sha))));
+		const work = runGit(hero.dir, "rev-list", "--reverse", "--topo-order", from, "--not", ...(already && heroSrcAtPlan !== "" ? [heroSrcAtPlan] : [`refs/heads/${home}`])).text.split("\n").filter((sha) => sha !== "" && !copies.has(sha));
 		const set = new Set<Sha>();
 		let heroTip: Sha = homePlan.tip;
 		// A rerun replays the dive as it is now: what the failed run landed is already on the home, so it replays to nothing.

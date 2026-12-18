@@ -131,7 +131,9 @@ export async function i3b8461aa9eac5f10837c2515b5231e78(args: Args, ctx: Ctx): P
 			throw new Error(`nothing was landed: ${gateRun.blocking.length} gate${gateRun.blocking.length === 1 ? "" : "s"} failed: ${gateRun.blocking.map((gate) => gate.name).join(", ")}; the report is on the dive`);
 		}
 
-		const trailers = [`Nosedive-Dive: ${id}`, `Nosedive-Feat: ${durableFeat(hero, dive, ctx.capes)}`, coAuthor(version)];
+		// The feat the work was for, and the durable feat it serves when that is another, which outlives a dropped goal.
+		const durable = durableFeat(hero, dive, ctx.capes);
+		const trailers = [`Nosedive-Dive: ${id}`, `Nosedive-Feat: ${dive.featId}`, ...(durable !== dive.featId ? [`Nosedive-Durable-Feat: ${durable}`] : []), coAuthor(version)];
 		const notes: string[] = [];
 		// What a rerun lands that the failed run had not published.
 		const later: string[] = [];

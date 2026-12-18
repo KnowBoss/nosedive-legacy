@@ -104,6 +104,25 @@ const commitAll = (f: Loop, message: string) => {
 };
 const order = (f: Loop) => (existsSync(join(f.hero, "..", "order.log")) ? readFileSync(join(f.hero, "..", "order.log"), "utf8").trim().split("\n") : []);
 
+test("Nosedive-Feat names the dive's own feat, and Nosedive-Durable-Feat the durable feat above it when that is another", async () => {
+	const f = fixture("land-durable-feat");
+	// An area kind with no Drop when is durable; the memo the dive is on is not, and hangs under an area, as `crud --parent` hangs it.
+	const [areaKind, area] = [mintUuid(), mintUuid()];
+	writeFileSync(join(f.hero, ".nosedive", "kinds", `${areaKind}.md`), `---\nkind: kind\nid: ${areaKind}\nname: area\ngist: "An area"\n---\n\n# Area\n`);
+	writeFileSync(join(f.hero, "kb", `${area}.md`), `---\nkind: area\nid: ${area}\nname: shelf\ngist: "A shelf"\n---\n\n# Shelf\n`);
+	declare(join(f.hero, "kb", `${f.heroId}.md`), area, "rel: work.feat");
+	declare(join(f.hero, "kb", `${area}.md`), f.featId, "rel: child.feat");
+	declare(join(f.hero, "kb", `${f.featId}.md`), area, "rel: parent.feat");
+	commitAll(f, "an area");
+	git(f.hero, "push", "-q", "origin", "HEAD:main");
+	await jump({ ref: f.featId }, f.ctx);
+	const id = f.onDeck();
+	f.commit("idea.md", "an idea\n");
+
+	await land({}, f.ctx);
+	assert.equal(git(f.checkout, "log", "-1", "--format=%(trailers:only,unfold)"), `Nosedive-Dive: ${id}\nNosedive-Feat: ${f.featId}\nNosedive-Durable-Feat: ${area}\n${nosedive}`);
+});
+
 test("runs the land.gates of the dive, its repos, its feat and the feat's ancestors, tallest first, before pushing, and reports each above the outcome", async () => {
 	const f = fixture("land-gates");
 	await jump({ ref: f.featId }, f.ctx);
